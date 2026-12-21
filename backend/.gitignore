@@ -1,0 +1,7 @@
+/target/
+**/*.pdb
+# 运行期数据目录产物（绝不入库）
+/0.d1
+/0.d1-*
+*.sqlite
+xtask-check.log

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="32" height="32" role="img" aria-label="Nexbea">
+  <title>Nexbea</title>
+  <!-- 32px 图标：N-立方单独使用。加粗到 7（小尺寸抗蚀），主色钴蓝 #2E5BFF ——
+       中间亮度，在浅色与深色浏览器标签栏上都 ≥3:1，不依赖底色。 -->
+  <g fill="none" stroke="#2E5BFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 22h28v28H10zM26 6h28v28M10 22L26 6M38 22L54 6M38 50L54 34"/>
+    <path d="M10 22L38 50"/>
+  </g>
+  <g fill="#2E5BFF">
+    <circle cx="10" cy="22" r="5"/>
+    <circle cx="38" cy="50" r="5"/>
+  </g>
+</svg>

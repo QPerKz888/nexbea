@@ -1,0 +1,63 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 规格 §2.1 feature 矩阵：
+#   v1（默认）= 零抽水审计构建：fee/auto/bridge/platform 代码不进编译单元
+#   v2        = 抽水(显式 fee 钱包) + 开发费客户端 + bridge 角色
+#   platform  = v2 全部 + 平台运营（费率托管下发 + 台账 + 自动通道服务端）
+# 互斥守卫 v1×v2 在 src/lib.rs 以 compile_error! 强制（§2.1）。
+[features]
+default = ["v1"]
+v1 = []
+v2 = []
+platform = ["v2"]
+
+[lib]
+name = "nexbea"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nexbea"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+
+rusqlite = { workspace = true }
+refinery = { workspace = true }
+
+argon2 = { workspace = true }
+password-hash = { workspace = true }
+jsonwebtoken = { workspace = true }
+captcha = { workspace = true }
+governor = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+ipnet = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+rust-embed = { workspace = true }
+
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+time = { workspace = true, features = ["formatting", "macros"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+http-body-util = { workspace = true }
+tower = { workspace = true }

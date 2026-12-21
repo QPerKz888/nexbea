@@ -1,0 +1,13 @@
+# Nexbea 仓库（仅本地 git，绝不 push——项目硬约束④）
+backend/target/
+**/target/
+*.pdb
+# 运行期数据目录产物
+0.d1
+0.d1-shm
+0.d1-wal
+proxy.toml
+audit-v1-report.json
+frontend/node_modules/
+frontend/dist/*
+!frontend/dist/index.html

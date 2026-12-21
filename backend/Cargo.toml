@@ -1,0 +1,71 @@
+# Nexbea backend workspace — 规格 §1.2
+# 单一核心 crate `engine`（lib + bin "nexbea"）+ 本地任务 crate `xtask`。
+# platform 不是独立 crate：它是 engine 的 cargo feature + 运行模式（规格 D1）。
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/xtask"]
+# 使 `cargo run` / `cargo check` / `cargo test` 在 backend/ 目录默认作用于 engine
+# （M1.4 验收命令 `cargo run -- --check-config --data-dir …` 按规格原文可跑）。
+default-members = ["crates/engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# —— 运行时 ——
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace"] }
+
+# —— DB（§1.3：rusqlite 0.37 + refinery 0.8◐；实测配套验证结论：
+#    refinery 0.8.x 的 rusqlite 上限为 0.33，rusqlite 0.37 需 refinery >= 0.9，
+#    两者 checksum 算法同为 SipHasher13(name,version,sql)，与原版库历史逐字节兼容）——
+rusqlite = { version = "0.37", features = ["bundled"] }
+refinery = { version = "0.9", features = ["rusqlite"] }
+
+# —— 安全栈（§7）——
+argon2 = { version = "0.5", features = ["std"] }
+password-hash = "0.5"
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+captcha = "1.0.0"
+governor = "0.10.4"
+rand = "0.8"
+base64 = "0.22"
+ipnet = "2"
+
+# —— 序列化 / 配置 ——
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# —— 静态内嵌 ——
+rust-embed = { version = "8.14.0", features = ["debug-embed", "compression", "deterministic-timestamps"] }
+
+# —— 观测 / 工具 ——
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v7"] }
+thiserror = "2"
+anyhow = "1"
+time = "0.3"
+
+# —— M4 起启用（feature 骨架不提前拉重依赖，登记于此避免版本漂移）——
+# totp-rs = "6.0.0"
+# ed25519-dalek = "2" / "3"
+# aes-gcm = "0.10" ; sha2 = "0.10"
+# reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# tokio-tungstenite = "0.24"
+
+# —— 测试 ——
+tempfile = "3"
+http-body-util = "0.1"
+
+# audit-v1 符号门（§2.3-2a）要求 release 构建保留符号信息
+[profile.release]
+debug = 1

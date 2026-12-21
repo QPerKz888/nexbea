@@ -1,0 +1,12 @@
+# 行尾策略（正确性关键）：refinery 对 V1–V4 迁移做 checksum 校验，文本必须与
+# 原版库历史逐字节一致（LF）。git 一律以 LF 存储/检出，禁止 autocrlf 改写。
+*.sql text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.lock text eol=lf
+*.ts text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
