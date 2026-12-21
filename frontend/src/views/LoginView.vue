@@ -142,8 +142,11 @@ async function submit() {
     </aside>
 
     <main class="form-col">
-      <form class="nx-card login-card nx-enter" @submit.prevent="submit">
-        <el-form ref="formRef" :model="{ username, password }" :rules="rules" label-position="top">
+      <!-- 联调修复：el-form 自身渲染 <form>，外层再包 form 属嵌套非法且提交绑在
+           内层（无 prevent）→ Enter/点击触发原生 GET 整页重载。统一为 SettingsView
+           模式：单 form + @submit.prevent 挂 el-form。 -->
+      <div class="nx-card login-card nx-enter">
+        <el-form ref="formRef" :model="{ username, password }" :rules="rules" label-position="top" @submit.prevent="submit">
           <el-form-item :label="t('login.username')" prop="username">
             <el-input v-model="username" autocomplete="username" :disabled="locked" size="large" />
           </el-form-item>
@@ -170,7 +173,7 @@ async function submit() {
             <template v-else>{{ t('login.submit') }}</template>
           </el-button>
         </el-form>
-      </form>
+      </div>
     </main>
   </div>
 </template>

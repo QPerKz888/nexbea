@@ -62,11 +62,12 @@ async function submit() {
 
 <template>
   <div class="pw-page">
-    <form class="nx-card pw-card nx-enter" @submit.prevent="submit">
+    <!-- 联调修复同 LoginView：不嵌套 form，提交事件绑在 el-form（其真实 <form>）上 -->
+    <div class="nx-card pw-card nx-enter">
       <img :src="logoUrl" alt="Nexbea" class="logo" />
       <h1>{{ t('password.title') }}</h1>
       <p class="nx-sub desc">{{ t('password.desc') }}</p>
-      <el-form label-position="top">
+      <el-form label-position="top" @submit.prevent="submit">
         <el-form-item :label="t('password.old')">
           <el-input v-model="old1" type="password" autocomplete="current-password" show-password />
         </el-form-item>
@@ -77,10 +78,10 @@ async function submit() {
         <el-form-item :label="t('password.confirmNew')">
           <el-input v-model="confirm" type="password" autocomplete="new-password" show-password />
         </el-form-item>
+        <el-alert v-if="error" :closable="false" type="error" show-icon class="err">{{ error }}</el-alert>
+        <el-button type="primary" native-type="submit" :loading="busy" class="submit">{{ t('password.submit') }}</el-button>
       </el-form>
-      <el-alert v-if="error" :closable="false" type="error" show-icon class="err">{{ error }}</el-alert>
-      <el-button type="primary" native-type="submit" :loading="busy" class="submit">{{ t('password.submit') }}</el-button>
-    </form>
+    </div>
   </div>
 </template>
 

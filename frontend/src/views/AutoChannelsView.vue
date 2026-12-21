@@ -14,7 +14,14 @@ import { tsText } from '@/utils/format'
 
 const { t } = useI18n()
 
-const routes = ref<unknown[]>([])
+/** 调度表行（§5.3；接口 M4.4 实装，此处为响应形状注记，字段如实可缺省） */
+interface AutoRouteRow {
+  listener?: string
+  coin?: string
+  pool?: string
+  score?: number
+}
+const routes = ref<AutoRouteRow[]>([])
 const routesError = ref<string | null>(null)
 const status = ref<Record<string, unknown> | null>(null)
 const inference = ref<AuditRow[]>([])
@@ -23,7 +30,7 @@ const inferenceError = ref<string | null>(null)
 onMounted(async () => {
   // 调度表（§5.3）
   try {
-    const { data } = await http.get<unknown[]>(API.autoRoutes, { skipAuthRedirect: true })
+    const { data } = await http.get<AutoRouteRow[]>(API.autoRoutes, { skipAuthRedirect: true })
     routes.value = Array.isArray(data) ? data : []
   } catch (e) {
     routesError.value = errText(e)
