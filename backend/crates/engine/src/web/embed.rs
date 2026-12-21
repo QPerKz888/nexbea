@@ -15,6 +15,31 @@ use crate::web::state::AppState;
 #[folder = "../../../frontend/dist"]
 pub struct Asset;
 
+/// 本地 dev 覆盖（任务 M3「本地 dev 走环境变量覆盖」）：`NEXBEA_SPA_DIR` 指向
+/// 前端构建目录（通常 `nexbea/frontend/dist`）时，SPA 资源**逐请求直读磁盘**——
+/// release 构建的前端联调不需要重编 Rust（debug 构建由 rust-embed `debug-embed`
+/// 特性天然直读，本覆盖让 release 轨道同样免重编）。未设置=内嵌资源。
+fn spa_dir_override() -> Option<std::path::PathBuf> {
+    let v = std::env::var_os("NEXBEA_SPA_DIR")?;
+    let p = std::path::PathBuf::from(v);
+    (!p.as_os_str().is_empty()).then_some(p)
+}
+
+/// 目录内安全解析：拒绝越界（`..`/绝对路径/盘符）——静态面只允许 dir 内文件。
+fn resolve_in_dir(dir: &std::path::Path, key: &str) -> Option<std::path::PathBuf> {
+    let mut out = dir.to_path_buf();
+    for seg in key.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || std::path::Path::new(seg).is_absolute() || seg.contains(':') {
+            return None;
+        }
+        out.push(seg);
+    }
+    out.is_file().then_some(out)
+}
+
 pub async fn spa_fallback(State(_st): State<AppState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     if path.starts_with("/api") || path.starts_with("/v1") {
@@ -26,6 +51,20 @@ pub async fn spa_fallback(State(_st): State<AppState>, req: Request) -> Response
     }
     let key = path.trim_start_matches('/');
     let key = if key.is_empty() { "index.html" } else { key };
+    // dev 覆盖优先（直读磁盘；读失败=404，绝不回退内嵌旧产物造成“改了什么看不到什么”）。
+    if let Some(dir) = spa_dir_override() {
+        return match resolve_in_dir(&dir, key).and_then(|f| std::fs::read(f).ok()) {
+            Some(bytes) => {
+                let mut resp = Response::new(Body::from(bytes));
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(mime_of(key)).unwrap(),
+                );
+                resp
+            }
+            None => ApiError::not_found().into_response(),
+        };
+    }
     match Asset::get(key) {
         Some(file) => {
             let ctype = mime_of(key);

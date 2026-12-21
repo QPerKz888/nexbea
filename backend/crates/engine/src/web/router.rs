@@ -3,10 +3,10 @@
 //! `/fee/verify`、`/api/nexbea/fee/disclosure`）。
 
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 
-use crate::web::api::{ports, system, wallets};
+use crate::web::api::{ports, security, system, wallets};
 use crate::web::{auth, embed, state::AppState};
 
 pub fn build(state: AppState) -> Router {
@@ -37,6 +37,34 @@ pub fn build(state: AppState) -> Router {
         // 系统
         .route("/api/u/i", get(system::instance_uuid))
         .route("/api/sys/info", get(system::sys_info))
+        // 发行轨道旗标（M3 前端披露区块/平台 Tab 显隐的单点数据源；全构建存在）
+        .route("/api/nexbea/info", get(system::nexbea_info))
+        // 面板 TLS（§8.2 保名；M4.8 前只读+如实 400，见 system.rs 注释）
+        .route("/api/web/tls", get(system::web_tls_get))
+        .route("/api/web/tls/{flag}", post(system::web_tls_set))
+        // 安全面（§8.3 security 组，M3.3：审计/导出/痕迹/参数/封禁——全构建注册，
+        // 事件类型集合按构建变化；fee_*/auto_* 前缀事件仅对应构建产生）
+        .route(
+            "/api/nexbea/security/params",
+            get(security::security_params),
+        )
+        .route("/api/nexbea/security/audit", get(security::audit_query))
+        .route(
+            "/api/nexbea/security/audit/export.csv",
+            get(security::audit_export_csv),
+        )
+        .route(
+            "/api/nexbea/security/login-attempts",
+            get(security::login_attempts),
+        )
+        .route(
+            "/api/nexbea/security/bans",
+            get(security::bans_list).post(security::bans_add),
+        )
+        .route(
+            "/api/nexbea/security/bans/{id}",
+            delete(security::bans_delete),
+        )
         // 会话
         .route("/api/_/logout", post(auth::logout))
         .route("/api/_/changepassword", post(auth::changepassword))

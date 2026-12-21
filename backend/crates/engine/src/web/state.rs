@@ -43,6 +43,11 @@ pub struct AppState {
     pub panel_settings: Arc<Vec<crate::config::legacy::PortSetting>>,
     /// 代理平面 supervisor（M2；None=面板-only 测试装配，热启停退化为 DB-only）。
     pub proxy: Option<Arc<crate::proxy::server::ProxySupervisor>>,
+    /// 运行模式（§2.4 判定结果："engine"|"platform"|"bridge"；/api/nexbea/info 输出）。
+    pub run_mode: &'static str,
+    /// 面板 TLS 配置位（proxy.toml/ENABLE_WEB_TLS 合并值；M4.8 前监听器未实装，
+    /// GET /api/web/tls 如实输出 enabled+active=false）。
+    pub panel_tls_enabled: bool,
 }
 
 impl AppState {

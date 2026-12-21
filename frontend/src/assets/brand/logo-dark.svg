@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 262 56" width="262" height="56" role="img" aria-label="Nexbea" style="color:#ECEEF2">
+  <title>Nexbea</title>
+  <!-- 深色版主标：几何与 logo.svg 完全一致，仅基准色改为 #ECEEF2（深底面板用）。 -->
+  <g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 22h28v28H10zM26 6h28v28M10 22L26 6M38 22L54 6M38 50L54 34"/>
+    <path d="M10 22L38 50"/>
+  </g>
+  <g fill="currentColor">
+    <circle cx="10" cy="22" r="4.4"/>
+    <circle cx="38" cy="50" r="4.4"/>
+  </g>
+  <g fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M82 50V18L104 50V18"/>
+    <path d="M112 39H134"/>
+    <path d="M134 39A11 11 0 1 0 130.07 47.43"/>
+    <path d="M142 28L162 50M162 28L142 50"/>
+    <path d="M170 18V50"/>
+    <circle cx="181" cy="39" r="11"/>
+    <path d="M200 39H222"/>
+    <path d="M222 39A11 11 0 1 0 218.07 47.43"/>
+    <circle cx="241" cy="39" r="11"/>
+    <path d="M247 28V50"/>
+  </g>
+</svg>

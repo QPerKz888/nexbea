@@ -1,0 +1,59 @@
+/**
+ * API 路径表——原版 `script/config.js` CONFIG.API 表的 TS 化版本（docs §A4：
+ * 全部集中一张表、路径参数手工 replace 的兼容性保留，规格 §9）。
+ * 路径与规格 §8 契约表逐条保名；`{id}` 占位用 fn 参数替换。
+ */
+
+export const API = {
+  // —— 认证（§8.2）——
+  login: '/api/_/login',
+  logout: '/api/_/logout',
+  changepassword: '/api/_/changepassword',
+  captcha: '/api/_/captcha',
+  ping: '/api/ping',
+  // —— 端口（§8.2 保名）——
+  ports: '/api/ports',
+  port: (id: string) => `/api/port/${encodeURIComponent(id)}`,
+  portNew: '/api/port/new',
+  portsImport: '/api/ports/import',
+  portStart: (id: string) => `/api/port/${encodeURIComponent(id)}/start`,
+  portStop: (id: string) => `/api/port/${encodeURIComponent(id)}/stop`,
+  portWorkers: (id: string) => `/api/port/${encodeURIComponent(id)}/workers`,
+  portWallets: (id: string) => `/api/port/${encodeURIComponent(id)}/wallets`,
+  // —— 统计/系统（§8.2）——
+  statPort: (id: string) => `/api/stat/port/${encodeURIComponent(id)}`,
+  sysInfo: '/api/sys/info',
+  instanceUuid: '/api/u/i',
+  version: '/api/version',
+  localVersion: '/api/local/version',
+  // —— 发行轨道旗标（§8.3 组 UI 投影；M3 前端显隐的单点数据源）——
+  nexbeaInfo: '/api/nexbea/info',
+  // —— 安全面（§8.3 security 组）——
+  securityParams: '/api/nexbea/security/params',
+  securityAudit: '/api/nexbea/security/audit',
+  securityAuditExport: '/api/nexbea/security/audit/export.csv',
+  securityLoginAttempts: '/api/nexbea/security/login-attempts',
+  securityBans: '/api/nexbea/security/bans',
+  securityBan: (id: number) => `/api/nexbea/security/bans/${id}`,
+  // —— 面板 TLS（§8.2 保名；M4.8 前只读）——
+  webTls: '/api/web/tls',
+  // —— fee（§8.3 fee 组；dev_fee_active 旗标为 true 才调用）——
+  feeDisclosure: '/api/nexbea/fee/disclosure',
+  // 矿工自证公开端点（D13-E2）：面板只生成可复制 URL，不由前端 fetch
+  feeVerify: '/fee/verify',
+  // —— auto（§8.3 auto 组；platform 旗标才调用；实装=M4.4）——
+  autoRoutes: '/api/nexbea/auto/routes',
+  autoStatus: '/api/nexbea/auto/status',
+  autoListeners: '/api/nexbea/auto/listeners',
+  // —— platform 管理面（§4.5；实装=M4.3，M3 只挂 UI 壳）——
+  platformFeeConfig: '/api/nexbea/platform/fee-config',
+  platformLedger: '/api/nexbea/platform/ledger',
+  platformPendingCoins: '/api/nexbea/platform/pending-coins',
+  // —— 日志（伪终端数据源 §A5；实装=M4，面板如实展示缺口）——
+  workerErrorLog: (id: string) => `/api/worker/${encodeURIComponent(id)}/error/log`,
+  runningLog: '/api/running/log',
+  errorLog: '/api/error/log',
+  requestLog: '/api/request/log',
+  // —— 币种字典（路由守卫全局依赖 §A2；实装=M5 币种目录）——
+  currencyConfig: '/api/currency/config',
+} as const

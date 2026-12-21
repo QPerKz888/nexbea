@@ -353,10 +353,11 @@ impl ProxyToml {
     }
 }
 
+/// TOML 注释必须以 `#` 起始——M3 联调实测：C 风格 `/* */` 头让**首启自生成、
+/// 二启即解析失败**（首启走内存配置不重读文件，掩盖了坏文件），数据目录无法重启
+/// =生产级故障。模板头改 `#` 并加往返回归测试 `generated_file_reparses`。
 fn header_comment() -> String {
-    "/* Nexbea 唯一敏感文件（0600/ACL）。绝对 12h 会话阈值系书面记录的低风险档 \
-     （规格 §7.2-#11，ASVS V7.1）。 */\n"
-        .to_string()
+    "# Nexbea 唯一敏感文件（0600/ACL）。绝对 12h 会话阈值系书面记录的低风险档（规格 §7.2-#11，ASVS V7.1）。\n".to_string()
 }
 
 pub fn random_b64(bytes: usize) -> String {
@@ -379,6 +380,23 @@ mod tests {
             .decode(cfg.secrets.jwt_secret.unwrap())
             .unwrap();
         assert!(dec.len() >= 32);
+    }
+
+    /// M3 联调回归：首启生成的 proxy.toml **必须可被第二次启动重新解析**
+    /// （旧版 `/* */` 头非法 TOML ⇒ 二启崩溃；本测试钉死生成面=合法输入面）。
+    #[test]
+    fn generated_file_reparses() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ProxyToml::load_or_default(dir.path(), true).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join("proxy.toml")).unwrap();
+        assert!(raw.starts_with('#'), "文件头必须是 TOML 注释: {raw}");
+        let second = ProxyToml::load_or_default(dir.path(), true).unwrap();
+        assert_eq!(
+            first.secrets.jwt_secret, second.secrets.jwt_secret,
+            "重启必须复用同一 jwt_secret（token 不脱空失效）"
+        );
+        // 直接 TOML 解析面（不经 load_or_create 的容错路径）
+        let _parsed: toml::Value = raw.parse().expect("生成的 proxy.toml 必须是合法 TOML");
     }
 
     /// §1.4 全量模板（本地无害值）：各构建都能整读；本构建未类型化的段落入 extra。

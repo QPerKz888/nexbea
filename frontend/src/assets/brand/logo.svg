@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 262 56" width="262" height="56" role="img" aria-label="Nexbea" style="color:#17181B">
+  <title>Nexbea</title>
+  <!-- 主标：线框立方（透明转发的隐喻），正面「左边+对角线+右边」构成字母 N，两枚节点=份额的矿工端与矿池端。 -->
+  <!-- 单色：所有描边/填充均为 currentColor，随 CSS color 换色；浅色底建议 #17181B。 -->
+  <g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <!-- 立方：前面(10,22)-(38,50)；后面(26,6)-(54,34)；深度棱在左上/右上/右下三个可见角 -->
+    <path d="M10 22h28v28H10zM26 6h28v28M10 22L26 6M38 22L54 6M38 50L54 34"/>
+    <!-- N 的对角棱（面的对角线，从左上到右下） -->
+    <path d="M10 22L38 50"/>
+  </g>
+  <g fill="currentColor">
+    <circle cx="10" cy="22" r="4.4"/>
+    <circle cx="38" cy="50" r="4.4"/>
+  </g>
+  <!-- 字标：手写几何 monoline 路径（非字体、无 text 元素）。圆头描边，与图形同一系统。 -->
+  <g fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M82 50V18L104 50V18"/>                              <!-- N -->
+    <path d="M112 39H134"/>                                      <!-- e 横杠 -->
+    <path d="M134 39A11 11 0 1 0 130.07 47.43"/>                 <!-- e 弧（右下开口） -->
+    <path d="M142 28L162 50M162 28L142 50"/>                     <!-- x -->
+    <path d="M170 18V50"/>                                       <!-- b 竖 -->
+    <circle cx="181" cy="39" r="11"/>                            <!-- b 肚 -->
+    <path d="M200 39H222"/>                                      <!-- e 横杠 -->
+    <path d="M222 39A11 11 0 1 0 218.07 47.43"/>                 <!-- e 弧 -->
+    <circle cx="241" cy="39" r="11"/>                            <!-- a 肚 -->
+    <path d="M247 28V50"/>                                       <!-- a 竖 -->
+  </g>
+</svg>

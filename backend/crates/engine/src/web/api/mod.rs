@@ -5,5 +5,6 @@
 //! 内**不存在** `/v1/fee-config`、`/api/nexbea/platform/*`、`/api/nexbea/auto/*`）。
 
 pub mod ports;
+pub mod security;
 pub mod system;
 pub mod wallets;

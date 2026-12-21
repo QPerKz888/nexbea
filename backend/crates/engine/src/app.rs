@@ -203,6 +203,14 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
         instance_id: uuid::Uuid::now_v7(),
         panel_settings: Arc::new(cfg.proxy.panel.port_settings.clone()),
         proxy: Some(supervisor.clone()),
+        // §2.4 模式 + 面板 TLS 配置位（M3 经 /api/nexbea/info 与 /api/web/tls 只读输出；
+        // 合并语义与 check_config 一致：legacy ENABLE_WEB_TLS=1 或 proxy.toml enable_tls=true）。
+        run_mode: match cfg.run_mode()? {
+            crate::RunMode::Engine => "engine",
+            crate::RunMode::Platform => "platform",
+            crate::RunMode::Bridge => "bridge",
+        },
+        panel_tls_enabled: cfg.legacy.enable_web_tls || cfg.proxy.panel.enable_tls,
     };
     GovernorGate::spawn_retain_task(Arc::new(GovernorGate::new()));
 
@@ -536,6 +544,8 @@ impl TestStack {
             instance_id: uuid::Uuid::now_v7(),
             panel_settings: Arc::new(Vec::new()),
             proxy: None,
+            run_mode: "engine",
+            panel_tls_enabled: false,
         };
         Ok(Self {
             state,

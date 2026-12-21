@@ -1,0 +1,177 @@
+/**
+ * Nexbea 面板基础样式 —— 令牌取自 nexbea/brand/brand.md（阶段 5 交付，实测对比度达标值）：
+ * 石墨中性阶 + 工程钴蓝 #2E5BFF + 审计琥珀 #F2A33C（深底）。
+ * 动效纪律（unslop §9 + 选型裁决）：单一缓动 cubicOut；只 transition
+ * color/background/border-color/opacity/transform；反馈 ≤150ms、入场 ≤250ms；
+ * prefers-reduced-motion 全部降级为静止。
+ */
+
+:root {
+  /* brand §3.1 主色 */
+  --nx-brand-600: #2e5bff;
+  --nx-brand-700: #1e3fcc;
+  --nx-brand-400: #6e8cff;
+  /* brand §3.2 石墨阶（深面板 = 默认轨道） */
+  --nx-sidebar: #0f0f10;
+  --nx-page: #141415;
+  --nx-card: #19191b;
+  --nx-raised: #232325;
+  --nx-hairline: rgba(237, 237, 237, 0.08);
+  --nx-text: #ededed;
+  --nx-text-2: #a1a1a6;
+  --nx-text-3: #85858b;
+  /* brand §3.3 语义色 */
+  --nx-online: #4cc38a;
+  --nx-offline: #7a828c;
+  --nx-alert: #e5484d;
+  --nx-audit-amber: #f2a33c;
+  --nx-audit-amber-text: #f2a33c;
+  /* brand §4 字体（自托管 OFL，无 CDN） */
+  --nx-font: 'Inter Variable', system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --nx-mono: 'JetBrains Mono Variable', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  /* 唯一缓动 + 三档时长（brand §5） */
+  --nx-ease: cubic-bezier(0.33, 1, 0.68, 1);
+  --nx-dur-feedback: 120ms;
+  --nx-dur-enter: 240ms;
+  --nx-dur-loader: 3000ms;
+}
+
+html.dark {
+  /* Element Plus 深色轨：品牌重着色（钴蓝主按钮；禁止渐变/发光——brand §3.4） */
+  --el-color-primary: var(--nx-brand-600);
+  --el-color-primary-light-3: #5475ff;
+  --el-color-primary-light-5: #7b93ff;
+  --el-color-primary-light-7: #a2b2ff;
+  --el-color-primary-light-8: #b8c4ff;
+  --el-color-primary-light-9: #ced6ff1a;
+  --el-color-primary-dark-2: var(--nx-brand-700);
+  --el-bg-color: var(--nx-card);
+  --el-bg-color-page: var(--nx-page);
+  --el-bg-color-overlay: var(--nx-raised);
+  --el-fill-color-light: var(--nx-raised);
+  --el-fill-color-lighter: var(--nx-raised);
+  --el-fill-color-blank: var(--nx-card);
+  --el-text-color-primary: var(--nx-text);
+  --el-text-color-regular: var(--nx-text-2);
+  --el-text-color-secondary: var(--nx-text-3);
+  --el-border-color: rgba(237, 237, 237, 0.12);
+  --el-border-color-light: var(--nx-hairline);
+  --el-border-color-lighter: var(--nx-hairline);
+  --el-border-color-extra-light: var(--nx-hairline);
+  --el-mask-color: rgba(15, 15, 16, 0.7);
+  --el-font-family: var(--nx-font);
+  --el-font-size-base: 14px;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--nx-page);
+  color: var(--nx-text);
+  font-family: var(--nx-font);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 数字/地址/哈希一律等宽 + tabular-nums（brand §4） */
+.nx-mono {
+  font-family: var(--nx-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.nx-num {
+  font-family: var(--nx-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.nx-big {
+  font-size: 28px;
+  line-height: 1.2;
+}
+
+/* 审计琥珀：色+文字成对出现是规范（brand §3.3），类只提供视觉，文案必须自带语义 */
+.nx-amber {
+  color: var(--nx-audit-amber);
+}
+.nx-amber-block {
+  border: 1px solid rgba(242, 163, 60, 0.45);
+  background: rgba(242, 163, 60, 0.08);
+  border-radius: 8px;
+}
+
+/* 状态点：在线绿 / 离线中性灰（离线不是事故，不用红——brand §3.3） */
+.nx-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.nx-dot--online { background: var(--nx-online); }
+.nx-dot--offline { background: var(--nx-offline); }
+.nx-dot--alert { background: var(--nx-alert); }
+
+/* 发丝线卡片 */
+.nx-card {
+  background: var(--nx-card);
+  border: 1px solid var(--nx-hairline);
+  border-radius: 10px;
+}
+
+/* 可交互反馈：只动 color/border/opacity/transform，≤120ms 单一缓动 */
+.nx-hoverable {
+  transition:
+    border-color var(--nx-dur-feedback) var(--nx-ease),
+    background-color var(--nx-dur-feedback) var(--nx-ease),
+    color var(--nx-dur-feedback) var(--nx-ease),
+    transform var(--nx-dur-feedback) var(--nx-ease);
+}
+.nx-hoverable:hover {
+  border-color: rgba(46, 91, 255, 0.45);
+}
+.nx-hoverable:active {
+  transform: scale(0.995);
+}
+
+/* 入场一次 + 小 stagger（面板首屏；动画只 opacity/transform） */
+@keyframes nx-rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.nx-enter {
+  animation: nx-rise var(--nx-dur-enter) var(--nx-ease) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 页面骨架通用 */
+.nx-page {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.nx-page-title {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 0;
+}
+.nx-sub {
+  color: var(--nx-text-2);
+  font-size: 12px;
+}
+.nx-hint {
+  color: var(--nx-text-3);
+  font-size: 12px;
+}

@@ -133,6 +133,70 @@ pub fn note_authorize_invalid(
     Ok(false)
 }
 
+// ——————————————————————————— 面板安全页（§8.3 security/bans，M3）———————————————————————————
+
+/// `GET /api/nexbea/security/bans` 行形态（V12 全列）。
+#[derive(serde::Serialize)]
+pub struct BanRowWire {
+    pub id: i64,
+    pub ip: String,
+    pub port: Option<i32>,
+    pub reason: String,
+    pub kind: String,
+    pub hits: i64,
+    pub created_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
+    pub active: i32,
+}
+
+pub fn list_bans(conn: &Connection, limit: i64) -> Result<Vec<BanRowWire>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, ip, port, reason, kind, hits, created_at_ms, expires_at_ms, active
+           FROM bans ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(BanRowWire {
+                id: r.get(0)?,
+                ip: r.get(1)?,
+                port: r.get(2)?,
+                reason: r.get(3)?,
+                kind: r.get(4)?,
+                hits: r.get(5)?,
+                created_at_ms: r.get(6)?,
+                expires_at_ms: r.get(7)?,
+                active: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// 手动封禁（面板操作，`kind='manual'` 区别于自动软封；duration=None=永久，
+/// 到期语义同 `active_ban_for`：expires_at_ms IS NULL ⇒ 恒活跃）。
+pub fn insert_manual_ban(
+    conn: &mut Connection,
+    ip: &str,
+    reason: &str,
+    now_ms: i64,
+    duration_ms: Option<i64>,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO bans (ip, port, reason, kind, hits, created_at_ms, expires_at_ms, active)
+         VALUES (?1, NULL, ?2, 'manual', 0, ?3, ?4, 1)",
+        params![ip, reason, now_ms, duration_ms.map(|d| now_ms + d)],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 解封：置 active=0（bans 行不删——审计链要求封禁历史可回溯；scheduler GC 同口径）。
+pub fn deactivate_ban(conn: &mut Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE bans SET active = 0 WHERE id = ?1 AND active = 1",
+        params![id],
+    )? > 0)
+}
+
 /// 窗口内该 IP 的违规计数（面板安全 Tab 展示 / 测试断言）。
 pub fn bucket_violations(conn: &Connection, ip: &str) -> Result<i64> {
     let v: Option<i64> = conn

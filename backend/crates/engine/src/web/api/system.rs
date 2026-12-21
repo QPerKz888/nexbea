@@ -55,6 +55,44 @@ pub async fn sys_info(State(st): State<AppState>) -> Json<serde_json::Value> {
     }))
 }
 
+/// `GET /api/nexbea/info`（M3：面板发行轨道/能力旗标单点。前端「开发费披露区块」
+/// 按 `dev_fee_active`（=v2 编译轨道）显隐，「平台运营」Tab 按 `platform_feature`
+/// 注册/显隐——§8.3 分组 × feature 的 UI 投影；本路由全构建存在，v1 输出
+/// `dev_fee_active=false/platform_feature=false`，不泄露任何配置内容）。
+pub async fn nexbea_info(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "feature": crate::BUILD_FEATURE,
+        "version": env!("CARGO_PKG_VERSION"),
+        "instance": st.instance_id.to_string(),
+        "mode": st.run_mode,
+        "dev_fee_active": cfg!(feature = "v2"),
+        "platform_feature": cfg!(feature = "platform"),
+        "panel_tls_enabled": st.panel_tls_enabled,
+    }))
+}
+
+/// `GET /api/web/tls`（§8.2 保名）。M3=状态只读：面板 TLS 监听器实装于 M4.8，
+/// 本版本如实报告 `active=false`，不提供可持久化但无效的“开关”（禁止假成功）。
+pub async fn web_tls_get(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "enabled": st.panel_tls_enabled,
+        "active": false,
+        "message": "panel TLS listener lands in M4.8; this build serves HTTP on the panel port",
+    }))
+}
+
+/// `POST /api/web/tls/{flag}`（§8.2 保名；M4.8 前一律 400+如实原因，见 web_tls_get 注释）。
+pub async fn web_tls_set(
+    axum::extract::Path(flag): axum::extract::Path<String>,
+) -> Result<axum::Json<serde_json::Value>, crate::web::error::ApiError> {
+    if flag != "0" && flag != "1" {
+        return Err(crate::web::error::ApiError::bad("flag must be 0 or 1"));
+    }
+    Err(crate::web::error::ApiError::bad(
+        "web TLS listener not implemented before M4.8 (config not persisted)",
+    ))
+}
+
 /// `GET /api/stat/port/{id}`（§8.2 `/stat/port/` 保名族；M2=实时源，
 /// stats 表历史曲线由 scheduler 15min 行供 M3 图表读取）。
 pub async fn stat_port(
