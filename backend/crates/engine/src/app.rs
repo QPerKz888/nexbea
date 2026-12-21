@@ -138,6 +138,7 @@ impl LoadedConfig {
 
 async fn run_async(cfg: LoadedConfig) -> Result<()> {
     init_tracing();
+    crate::proxy::connection::ensure_crypto_provider();
     std::fs::create_dir_all(&cfg.data_dir)?;
 
     // —— 1. db：打开 + 迁移（refinery V1–V17）——
@@ -169,10 +170,25 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
         .context("jwt_secret 缺失（首启应已生成）")?;
     let secret_bytes =
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &jwt_secret)?;
+    let stats = StatsHandle(StatsStore::new());
+
+    // —— 4b. 代理平面依赖（M2）——
+    let proxy_section = Arc::new(cfg.proxy.proxy.clone());
+    let extra_ca = load_extra_ca(&cfg.data_dir, proxy_section.tls_ca_pem.as_deref())?;
+    let tls_client = crate::proxy::connection::pool_client_config(extra_ca.as_deref())?;
+    let proxy_deps = Arc::new(crate::proxy::ProxyDeps {
+        db: db.clone(),
+        audit: audit_handle.clone(),
+        stats: stats.clone(),
+        tls_client,
+        cfg: proxy_section.clone(),
+    });
+    let supervisor = crate::proxy::server::ProxySupervisor::new(proxy_deps);
+
     let state = AppState {
         db: db.clone(),
         audit: audit_handle.clone(),
-        stats: StatsHandle(StatsStore::new()),
+        stats: stats.clone(),
         jwt: Arc::new(JwtIssuer::new(secret_bytes)),
         captcha: Arc::new(CaptchaStore::new(clock.clone())),
         login_gate: build_login_gate(clock.clone()),
@@ -186,8 +202,24 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
         lockout_capped_dedup: Arc::new(Mutex::new(Default::default())),
         instance_id: uuid::Uuid::now_v7(),
         panel_settings: Arc::new(cfg.proxy.panel.port_settings.clone()),
+        proxy: Some(supervisor.clone()),
     };
     GovernorGate::spawn_retain_task(Arc::new(GovernorGate::new()));
+
+    // —— 4c. 拉起 status=2 端口（docs §B2-4；protocol=3 已被 bootstrap 裁决为 0，
+    // 双保险再过滤一次；bind 失败/缺证书=面板可见 error，不阻断其余端口）——
+    start_running_ports(&db, &supervisor).await;
+
+    // —— 4d. scheduler（M2.5：30s sys_stats / 15min stats+nc / 45–60min currency / bans GC）——
+    let (sched_stop, sched_rx) = tokio::sync::watch::channel(false);
+    let scheduler = crate::stats::Scheduler::new(
+        db.clone(),
+        stats.clone(),
+        crate::stats::SchedulerIntervals::default(),
+        state.instance_id.to_string(),
+    );
+    scheduler.spawn(sched_rx);
+    let _ = sched_stop; // 进程退出即止（M4 优雅停机接线 shutdown 审计）
 
     // —— 5. 面板监听 ——
     let port = cfg.legacy.start_port.unwrap_or(cfg.proxy.panel.start_port);
@@ -206,6 +238,82 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
     .await
     .context("面板监听异常退出")?;
     Ok(())
+}
+
+/// `[proxy] tls_ca_pem`（相对 data-dir 或绝对路径）读取；缺文件=启动失败
+/// （配置意图=验证内网池，静默回退到公共根库会让池侧 TLS 悄悄验不过/或误验，
+/// 两种都不可接受）。
+fn load_extra_ca(data_dir: &Path, p: Option<&str>) -> Result<Option<Vec<u8>>> {
+    match p {
+        None => Ok(None),
+        Some(path) => {
+            let pp = std::path::Path::new(path);
+            let full = if pp.is_absolute() {
+                pp.to_path_buf()
+            } else {
+                data_dir.join(pp)
+            };
+            let bytes = std::fs::read(&full)
+                .with_context(|| format!("读取 [proxy] tls_ca_pem 失败: {}", full.display()))?;
+            Ok(Some(bytes))
+        }
+    }
+}
+
+/// 启动编排的端口面（run 与 e2e 装配共用）。
+pub async fn start_running_ports(
+    db: &DbHandle,
+    supervisor: &Arc<crate::proxy::server::ProxySupervisor>,
+) {
+    let rows = match db
+        .send(|conn| crate::db::query::servers::list_startable(conn))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("读取 status=2 端口失败: {e:#}");
+            return;
+        }
+    };
+    for row in rows {
+        if row.is_nginx_tunnel() {
+            continue; // §6.2-V5 双保险
+        }
+        let spec = match crate::web::api::ports::port_spec_for_public(
+            &row,
+            supervisor.cfg().reject_invalid_shares,
+            supervisor.cfg().low_diff_check,
+        ) {
+            Some(s) => s,
+            None => {
+                let msg = "pool_address empty; port not startable".to_string();
+                let id = row.id.clone();
+                let _ = db
+                    .send(move |conn| {
+                        crate::db::query::servers::set_status(conn, &id, 0, Some(&msg))
+                    })
+                    .await;
+                tracing::warn!(
+                    "端口 {} (id={}) 缺 pool_address，已置停并写明原因",
+                    row.port,
+                    row.id
+                );
+                continue;
+            }
+        };
+        match supervisor.start(spec).await {
+            Ok(addr) => tracing::info!("代理端口已监听 {} (pool={})", addr, row.port),
+            Err(e) => {
+                let msg = format!("port start failed: {e}");
+                let id = row.id.clone();
+                let m = msg.clone();
+                let _ = db
+                    .send(move |conn| crate::db::query::servers::set_status(conn, &id, 0, Some(&m)))
+                    .await;
+                tracing::warn!("端口 {} 启动失败（面板 error 可见）: {msg}", row.port);
+            }
+        }
+    }
 }
 
 /// 生产登录桶 = governor（规格选型，参数表 #5/#6）。
@@ -427,6 +535,7 @@ impl TestStack {
             lockout_capped_dedup: Arc::new(Mutex::new(Default::default())),
             instance_id: uuid::Uuid::now_v7(),
             panel_settings: Arc::new(Vec::new()),
+            proxy: None,
         };
         Ok(Self {
             state,
@@ -434,5 +543,26 @@ impl TestStack {
             audit: audit_handle,
             clock,
         })
+    }
+
+    /// M2 测试装配：给栈挂上代理 supervisor（e2e/failover/守恒测试入口）。
+    /// 与生产路径同源：ProxyDeps + ProxySupervisor + [proxy] 段覆盖参数。
+    pub fn attach_proxy(
+        &mut self,
+        section: crate::config::proxy_toml::ProxySection,
+        extra_ca_pem: Option<&[u8]>,
+    ) -> Arc<crate::proxy::server::ProxySupervisor> {
+        let tls_client =
+            crate::proxy::connection::pool_client_config(extra_ca_pem).expect("tls client config");
+        let deps = Arc::new(crate::proxy::ProxyDeps {
+            db: self.db.clone(),
+            audit: self.audit.clone(),
+            stats: self.state.stats.clone(),
+            tls_client,
+            cfg: Arc::new(section),
+        });
+        let sup = crate::proxy::server::ProxySupervisor::new(deps);
+        self.state.proxy = Some(sup.clone());
+        sup
     }
 }

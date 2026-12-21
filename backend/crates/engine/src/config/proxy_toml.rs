@@ -31,6 +31,11 @@ pub struct ProxyToml {
     pub secrets: SecretsSection,
     #[serde(default)]
     pub security: SecuritySection,
+    /// 代理平面运行参数（M2；§7.5 参数表的可运维覆盖面。规格 §1.4 未含本段，
+    /// 新增理由=蓝本 §6.3「无效份额本地拦截必须可配置」+ §12.2-7「缓冲/闸参数
+    /// 可调并如实记录实测」——已登记阶段报告 M2 偏差记录）。
+    #[serde(default)]
+    pub proxy: ProxySection,
     /// 当前构建未识别的段（含按 feature 应忽略的 fee/platform/auto_listener/…）。
     /// 审计事件对每个键产出 SectionIgnored（§1.4「读到即忽略并 warn」的泛化，
     /// 段名零常量入 v1 字节面）。
@@ -113,6 +118,88 @@ pub struct SecuritySection {
     /// 空=不限；非空时仅白名单来源可达 `/api/_/login` 与 `/api/_/captcha`（§7.2-④）。
     #[serde(default)]
     pub login_allow_cidrs: Vec<String>,
+}
+
+/// `[proxy]`（M2，规格 §1.4 之外的新增段——理由见字段注）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxySection {
+    /// 代理监听绑定地址（默认 0.0.0.0，与原版一致；建议运维改内网段）。
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    /// 无效份额本地拦截开关（蓝本 §6.3：可配置；**默认关**=纯透传，
+    /// §5.3「唯一差异=本地拦截开关保持默认关」。开启后拒收必计数+回执）。
+    #[serde(default)]
+    pub reject_invalid_shares: bool,
+    /// 低难度份额判定的 dialect opt-in（**默认关**，M2 安全边界：自带长 hex 段
+    /// 可能是 mixHash=无前置零要求，误开=误杀有效份额；逐币种安全矩阵=币种
+    /// 解析器目录 M5）。仅影响 `low difficulty share`；`h-not-zero` 恒安全。
+    #[serde(default)]
+    pub low_diff_check: bool,
+    /// 握手首行超时 s（§7.5 HandshakeGate=10s）。
+    #[serde(default = "default_handshake_secs")]
+    pub handshake_timeout_secs: u64,
+    /// subscribe ≤3/min/IP/端口（§7.5 握手优先序闸）。
+    #[serde(default = "default_subscribe_per_min")]
+    pub subscribe_per_min: u32,
+    /// 并发双闸：每 IP 每端口上限（§7.5=64）。
+    #[serde(default = "default_per_ip_conns")]
+    pub per_ip_conns: u32,
+    /// accept 令牌桶：每秒回补（T12 per_second(1)）。
+    #[serde(default = "default_accept_per_sec")]
+    pub accept_per_sec: u32,
+    /// accept 令牌桶：突发容量（T12 burst(8) ⇒ 瞬时可容 1+8=9）。
+    #[serde(default = "default_accept_burst")]
+    pub accept_burst: u32,
+    /// 池侧 TLS 追加根证书 PEM 路径（内网自签池；**无跳过验证开关**）。
+    #[serde(default)]
+    pub tls_ca_pem: Option<String>,
+    /// 软封时长（s）：authorize 非法 20 次/10min ⇒ 软封（§7.5=600s 窗口口径）。
+    #[serde(default = "default_softban_secs")]
+    pub softban_secs: i64,
+    /// 握手洪泛封禁时长（s）（§7.5 flood_ban）。
+    #[serde(default = "default_floodban_secs")]
+    pub flood_ban_secs: i64,
+}
+
+fn default_handshake_secs() -> u64 {
+    10
+}
+fn default_subscribe_per_min() -> u32 {
+    3
+}
+fn default_per_ip_conns() -> u32 {
+    64
+}
+fn default_accept_per_sec() -> u32 {
+    1
+}
+fn default_accept_burst() -> u32 {
+    8
+}
+fn default_softban_secs() -> i64 {
+    10 * 60 * 1000
+}
+fn default_floodban_secs() -> i64 {
+    10 * 60 * 1000
+}
+
+impl Default for ProxySection {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            reject_invalid_shares: false,
+            low_diff_check: false,
+            handshake_timeout_secs: default_handshake_secs(),
+            subscribe_per_min: default_subscribe_per_min(),
+            per_ip_conns: default_per_ip_conns(),
+            accept_per_sec: default_accept_per_sec(),
+            accept_burst: default_accept_burst(),
+            tls_ca_pem: None,
+            softban_secs: default_softban_secs(),
+            flood_ban_secs: default_floodban_secs(),
+        }
+    }
 }
 
 impl SecuritySection {

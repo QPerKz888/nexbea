@@ -125,9 +125,9 @@ pub enum EventType {
     AutoListenerStop,
     #[cfg(feature = "platform")]
     AutoFailover,
-    #[cfg(feature = "platform")]
+    // §7.6 门控规则只针对 fee_*/auto_*/bridge_* 前缀；本对是 stratum 侧防护面
+    // 事件（§7.5），**所有构建存在**——代理闸门自 M2 起在 v1 也在跑。
     HandshakeFloodBan,
-    #[cfg(feature = "platform")]
     AuthorizeInvalidBan,
 }
 
@@ -202,9 +202,7 @@ impl EventType {
             AutoListenerStop => "auto_listener_stop",
             #[cfg(feature = "platform")]
             AutoFailover => "auto_failover",
-            #[cfg(feature = "platform")]
             HandshakeFloodBan => "handshake_flood_ban",
-            #[cfg(feature = "platform")]
             AuthorizeInvalidBan => "authorize_invalid_ban",
         }
     }
@@ -249,7 +247,9 @@ impl EventType {
             | TotpEnable
             | TotpDisable
             | LoginGlobalCaptchaEngaged
-            | LoginGlobalCaptchaDisengaged => Severity::Medium,
+            | LoginGlobalCaptchaDisengaged
+            | HandshakeFloodBan
+            | AuthorizeInvalidBan => Severity::Medium,
             // 读与常规认证流水（low）
             _ => Severity::Low,
         }

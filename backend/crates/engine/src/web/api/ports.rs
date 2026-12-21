@@ -223,6 +223,9 @@ pub async fn delete_port(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(sup) = &st.proxy {
+        sup.stop(&id).await;
+    }
     let deleted = st
         .db
         .send({
@@ -277,6 +280,39 @@ pub async fn start_port(
         .await;
         return Err(ApiError::bad(PROTOCOL3_ERROR));
     }
+    // M2：热启动代理监听（§B5 status 热启停；bind 失败/缺证书 ⇒ error 列可见，
+    // 不静默——面板与审计如实呈现，硬约束⑤同源原则）。
+    if let Some(sup) = &st.proxy {
+        let spec = match port_spec_for(
+            &row,
+            sup.cfg().reject_invalid_shares,
+            sup.cfg().low_diff_check,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let st2 = st.clone();
+                let id2 = row.id.clone();
+                let msg = e.message.clone();
+                let _ = st2
+                    .db
+                    .send(move |conn| qservers::set_status(conn, &id2, 0, Some(&msg)))
+                    .await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = sup.start(spec).await {
+            let msg = format!("port start failed: {e}");
+            let id2 = row.id.clone();
+            let _ = st
+                .db
+                .send(move |conn| qservers::set_status(conn, &id2, 0, Some(&msg)))
+                .await;
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "port start failed",
+            ));
+        }
+    }
     audit_simple(
         &st,
         EventType::PortStart,
@@ -293,6 +329,9 @@ pub async fn stop_port(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ServerRow>> {
+    if let Some(sup) = &st.proxy {
+        sup.stop(&id).await;
+    }
     let ok = st
         .db
         .send({
@@ -340,13 +379,13 @@ pub async fn list_port_wallets(
     Ok(Json(wallets.iter().map(WalletWire::from).collect()))
 }
 
-/// `GET /api/port/{id}/workers` —— M1 空壳（无代理平面 ⇒ 恒空数组；
-/// 键集快照测试用 `WorkerWire` 直接断言，见 tests/wire_dialect_snapshot.rs）。
+/// `GET /api/port/{id}/workers`（§8.5 workers 方言；M2 起为代理平面实时观测源，
+/// 无会话=空数组。本地拦截数经 `fail`/`port_diagnostics` 双口径可指认）。
 pub async fn list_port_workers(
-    State(_st): State<AppState>,
-    Path(_id): Path<String>,
-) -> Json<serde_json::Value> {
-    Json(json!([]))
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<Vec<crate::models::stats::WorkerWire>> {
+    Json(st.stats.0.workers_of(&id))
 }
 
 /// `POST /api/ports/import`（参数表 #14 每 IP 5/min；body = port-config.json
@@ -441,4 +480,39 @@ async fn audit_simple(
     e.target_id = target_id;
     e.diff_after = Some(crate::audit::diff::redacted_json(&diff));
     st.audit.emit(e);
+}
+
+/// 装配层公共入口（app.rs 启动编排）：解析失败=None（调用方写 error 列）。
+pub fn port_spec_for_public(
+    row: &ServerRow,
+    reject_invalid_shares: bool,
+    low_diff_check: bool,
+) -> Option<std::sync::Arc<crate::proxy::PortSpec>> {
+    port_spec_for(row, reject_invalid_shares, low_diff_check).ok()
+}
+
+/// `servers` 行 → 代理平面启动输入（§7.5/蓝本 §2.2；connect_mode=1 ⇒ 池侧 TLS，
+/// connect_mode2 同理=备用不同协议语义，docs §B4）。
+pub(crate) fn port_spec_for(
+    row: &ServerRow,
+    reject_invalid_shares: bool,
+    low_diff_check: bool,
+) -> ApiResult<std::sync::Arc<crate::proxy::PortSpec>> {
+    use crate::proxy::PortSpec;
+    let primary = row.pool_address.clone().unwrap_or_default();
+    if primary.trim().is_empty() {
+        return Err(ApiError::bad("pool_address empty; port not startable"));
+    }
+    Ok(std::sync::Arc::new(PortSpec {
+        server_id: std::sync::Arc::from(row.id.as_str()),
+        port: row.port.max(0) as u16,
+        protocol: row.protocol,
+        limit_connections: row.limit_connections.max(1) as u32,
+        pool_primary: primary,
+        primary_tls: row.connect_mode == 1,
+        pool_backup: row.pool_address2.clone().filter(|s| !s.trim().is_empty()),
+        backup_tls: row.connect_mode2 == 1,
+        reject_invalid_shares,
+        low_diff_check,
+    }))
 }

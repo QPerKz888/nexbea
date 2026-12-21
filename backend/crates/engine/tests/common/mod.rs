@@ -19,7 +19,133 @@ use nexbea::security::Clock as _;
 use nexbea::security::TestClock;
 use nexbea::web::{router, state::AppState};
 
+pub mod mock_miner;
+pub mod mock_pool;
+
 pub const T0_MS: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
+
+/// 代理平面测试栈：TestStack + supervisor + 一个已登记（未启动）的 servers 行。
+/// 端口一律绑 127.0.0.1:0（临时口），由 supervisor 回填真实 addr。
+pub struct ProxyTestApp {
+    pub app: TestApp,
+    pub supervisor: std::sync::Arc<nexbea::proxy::server::ProxySupervisor>,
+}
+
+impl ProxyTestApp {
+    /// 建栈 + 挂代理（reject/low_diff 由参数决定，其余走 §7.5 默认值）。
+    pub async fn with_proxy(reject_invalid_shares: bool, low_diff_check: bool) -> Self {
+        Self::with_proxy_ca(reject_invalid_shares, low_diff_check, None).await
+    }
+
+    /// 完全自定义 [proxy] 段（T12 闸参数组用）。
+    pub async fn with_section(section: nexbea::config::proxy_toml::ProxySection) -> Self {
+        Self::with_section_ca(section, None).await
+    }
+
+    /// extra_ca_pem=Some ⇒ 池侧 TLS 信任该自签根（connect_mode=1 测试）。
+    pub async fn with_proxy_ca(
+        reject_invalid_shares: bool,
+        low_diff_check: bool,
+        extra_ca_pem: Option<&[u8]>,
+    ) -> Self {
+        let section = nexbea::config::proxy_toml::ProxySection {
+            bind: "127.0.0.1".into(),
+            reject_invalid_shares,
+            low_diff_check,
+            handshake_timeout_secs: 3,
+            subscribe_per_min: 3,
+            per_ip_conns: 64,
+            accept_per_sec: 1,
+            accept_burst: 8,
+            tls_ca_pem: None,
+            softban_secs: 600_000,
+            flood_ban_secs: 600_000,
+        };
+        Self::with_section_ca(section, extra_ca_pem).await
+    }
+
+    pub async fn with_section_ca(
+        section: nexbea::config::proxy_toml::ProxySection,
+        extra_ca_pem: Option<&[u8]>,
+    ) -> Self {
+        let app = TestApp::new().await;
+        let mut stack_app = app;
+        let tls_client = nexbea::proxy::connection::pool_client_config(extra_ca_pem).unwrap();
+        let deps = std::sync::Arc::new(nexbea::proxy::ProxyDeps {
+            db: stack_app.state.db.clone(),
+            audit: stack_app.state.audit.clone(),
+            stats: stack_app.state.stats.clone(),
+            tls_client,
+            cfg: std::sync::Arc::new(section),
+        });
+        let sup = nexbea::proxy::server::ProxySupervisor::new(deps);
+        let mut st = stack_app.state.clone();
+        st.proxy = Some(sup.clone());
+        stack_app.state = st;
+        stack_app.router = router::build(stack_app.state.clone());
+        Self {
+            app: stack_app,
+            supervisor: sup,
+        }
+    }
+
+    /// 登记一个 servers 行并启动监听，返回 (id, 监听地址)。
+    pub async fn start_port(
+        &self,
+        row: nexbea::models::server::ServerRow,
+    ) -> (String, std::net::SocketAddr) {
+        let id = row.id.clone();
+        let db = self.app.state.db.clone();
+        let r = row.clone();
+        db.send(move |conn| nexbea::db::query::servers::insert_server(conn, &r))
+            .await
+            .unwrap();
+        let spec = std::sync::Arc::new(nexbea::proxy::PortSpec {
+            server_id: std::sync::Arc::from(row.id.as_str()),
+            port: 0, // 临时口
+            protocol: row.protocol,
+            limit_connections: row.limit_connections.max(1) as u32,
+            pool_primary: row.pool_address.clone().unwrap(),
+            primary_tls: row.connect_mode == 1,
+            pool_backup: row.pool_address2.clone().filter(|s| !s.trim().is_empty()),
+            backup_tls: row.connect_mode2 == 1,
+            reject_invalid_shares: self.supervisor.cfg().reject_invalid_shares,
+            low_diff_check: self.supervisor.cfg().low_diff_check,
+        });
+        let addr = self.supervisor.start(spec).await.expect("proxy port start");
+        (id, addr)
+    }
+}
+
+/// 便捷：造一个 servers 行（pool=主地址，可选备；protocol/connect_mode 参数化）。
+pub fn server_row(
+    id: &str,
+    pool_primary: String,
+    pool_backup: Option<String>,
+    protocol: i32,
+    connect_mode: i32,
+    connect_mode2: i32,
+) -> nexbea::models::server::ServerRow {
+    nexbea::models::server::ServerRow {
+        id: id.to_string(),
+        port: 0,
+        name: Some(format!("test-{id}")),
+        currency: Some("ETC".into()),
+        category: None,
+        protocol,
+        limit_connections: 65535,
+        pool_address: Some(pool_primary),
+        pool_address2: pool_backup,
+        connect_mode,
+        connect_mode2,
+        mode: 0,
+        status: 2,
+        error: None,
+        nc: 0,
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
 
 /// 仓库夹具（规格 §1.2：集成测试直接读仓库夹具，路径常量不复制——
 /// 需要写入的场景一律先复制进 tempdir）。

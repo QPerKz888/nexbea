@@ -41,6 +41,8 @@ pub struct AppState {
     pub instance_id: uuid::Uuid,
     /// PORT_SETTINGS 合并视图（rust-config > proxy.toml；§8.5 setting 对象原样回显）。
     pub panel_settings: Arc<Vec<crate::config::legacy::PortSetting>>,
+    /// 代理平面 supervisor（M2；None=面板-only 测试装配，热启停退化为 DB-only）。
+    pub proxy: Option<Arc<crate::proxy::server::ProxySupervisor>>,
 }
 
 impl AppState {

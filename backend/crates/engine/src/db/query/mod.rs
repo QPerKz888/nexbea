@@ -2,6 +2,7 @@
 //! 由单写者线程执行——见 db::mod 边界注释）。
 
 pub mod audit;
+pub mod bans;
 pub mod login;
 pub mod servers;
 pub mod users;

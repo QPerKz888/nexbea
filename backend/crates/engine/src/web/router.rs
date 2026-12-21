@@ -29,11 +29,14 @@ pub fn build(state: AppState) -> Router {
         .route("/api/ports/import", post(ports::import_config))
         .route("/api/port/{id}/start", post(ports::start_port))
         .route("/api/port/{id}/stop", post(ports::stop_port))
-        // 设备/钱包观测（v1 只读；workers M1 空壳）
+        // 设备/钱包观测（v1 只读；workers M2=代理实时源）
         .route("/api/port/{id}/workers", get(ports::list_port_workers))
         .route("/api/port/{id}/wallets", get(ports::list_port_wallets))
+        // 统计（§8.2 保名族；M2 实时源）
+        .route("/api/stat/port/{id}", get(system::stat_port))
         // 系统
         .route("/api/u/i", get(system::instance_uuid))
+        .route("/api/sys/info", get(system::sys_info))
         // 会话
         .route("/api/_/logout", post(auth::logout))
         .route("/api/_/changepassword", post(auth::changepassword))

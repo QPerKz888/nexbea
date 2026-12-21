@@ -46,8 +46,17 @@ toml = "0.8"
 # —— 静态内嵌 ——
 rust-embed = { version = "8.14.0", features = ["debug-embed", "compression", "deterministic-timestamps"] }
 
+# —— TLS（M2 代理平面：池侧 tokio-rustls / 矿机侧 TLS 监听；ring 后端，
+#    避开 aws-lc 在 Windows 上的 cmake/nasm 构建负担——§1.3「TLS=rustls」）——
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "0.26"
+bytes = "1"
+
 # —— 观测 / 工具 ——
 tracing = "0.1"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 clap = { version = "4", features = ["derive"] }
 uuid = { version = "1", features = ["v7"] }
@@ -65,6 +74,9 @@ time = "0.3"
 # —— 测试 ——
 tempfile = "3"
 http-body-util = "0.1"
+# M2：mock 矿池/假矿机 TLS 自签证书 + 份额守恒性质测试（§10 T3 proptest）
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 # audit-v1 符号门（§2.3-2a）要求 release 构建保留符号信息
 [profile.release]

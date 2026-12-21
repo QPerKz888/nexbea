@@ -1,12 +1,53 @@
-//! stratum 代理平面（§7.5 / 蓝本 §2）。
+//! stratum 代理平面（§7.5 / 蓝本 §2，M2 落地）。
 //!
-//! M1 = 模块声明占位（§2.2 矩阵：proxy/ 在所有构建存在但 M1 无监听行为）。
-//! M2 落地：`server.rs`（accept + bans/令牌桶/并发双闸）、`worker.rs`（会话状态机
-//! Init→Handshake→Authorized→Working→UpLost→Closing，§7.5.1 每会话 1:1 专属上游连接）、
-//! `connection.rs`（Tcp/Tls 行抽象 + SOCKS5）、`util.rs`（h-not-zero / 低难度校验）、
-//! `frame.rs`（stratum 行编解码）、`tls.rs`（rustls 池侧）。
+//! - [`frame`]：stratum 行编解码（4096B 行闸）；
+//! - [`connection`]：Tcp/Tls 行级抽象（原版三通道砍掉 KENC，蓝本 §6.6）；
+//! - [`server`]：accept + bans/令牌桶/并发双闸 + 每端口 supervisor（热启停）；
+//! - [`worker`]：会话状态机 `Init→Handshake→Authorized→Working→UpLost→Closing`
+//!   （§7.5），**每下游会话 1:1 专属上游连接**（§7.5.1/D21），主备切换
+//!   connect_mode2 语义（docs §B4），无效份额本地拒收（默认关，开启即计数
+//!   可见 + 标准回执，蓝本 §6.3 无静默红线）；
+//! - [`util`]：h-not-zero / low difficulty share 本地校验（M5 接币种解析器）。
 //!
-//! 运行期裁决（§6.2-V5）：protocol=3 端口在 M2 装配阶段跳过启动 + error 文案 +
-//! `port_unsupported_protocol` 审计（M1.6 已按裁决处理 status 与 error，见 app::bootstrap）。
+//! 运行期裁决（§6.2-V5）：protocol=3 端口不启动——app 装配层跳过 + error 文案 +
+//! `port_unsupported_protocol` 审计（bootstrap 已裁决，start 路由二次拦截）。
 
-// M2: pub mod server; pub mod worker; pub mod connection; pub mod util; pub mod frame; pub mod tls;
+pub mod connection;
+pub mod frame;
+pub mod server;
+pub mod util;
+pub mod worker;
+
+use std::sync::Arc;
+
+use crate::audit::AuditHandle;
+use crate::db::DbHandle;
+use crate::stats::StatsHandle;
+
+/// 一个已启动监听端口的会话装配输入（从 `servers` 行 + `[proxy]` 段合成）。
+#[derive(Clone)]
+pub struct PortSpec {
+    pub server_id: Arc<str>,
+    pub port: u16,
+    /// 下游监听协议：0=tcp 1=tls（值域 §6.2-V5；3 不启动）。
+    pub protocol: i32,
+    pub limit_connections: u32,
+    pub pool_primary: String,
+    pub primary_tls: bool,
+    pub pool_backup: Option<String>,
+    pub backup_tls: bool,
+    /// 无效份额本地拦截开关（默认关，蓝本 §5.3；开启 ⇒ 拒收计数面板可见）。
+    pub reject_invalid_shares: bool,
+    /// `low difficulty share` dialect opt-in（默认关；见 [`util`] 模块头红线）。
+    pub low_diff_check: bool,
+}
+
+/// 代理平面共享依赖（Arc 化，accept 循环逐会话 clone Arc）。
+pub struct ProxyDeps {
+    pub db: DbHandle,
+    pub audit: AuditHandle,
+    pub stats: StatsHandle,
+    /// 池侧 TLS 客户端（验证常开；根库=webpki-roots+追加 CA）。
+    pub tls_client: Arc<rustls::ClientConfig>,
+    pub cfg: Arc<crate::config::proxy_toml::ProxySection>,
+}

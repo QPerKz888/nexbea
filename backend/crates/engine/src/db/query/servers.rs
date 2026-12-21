@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::config::legacy::LegacyServer;
 use crate::models::server::ServerRow;
@@ -135,6 +135,97 @@ pub fn insert_server(conn: &mut Connection, s: &ServerRow) -> Result<()> {
                 s.error, s.nc],
     )?;
     Ok(())
+}
+
+/// protocol=1 端口启动用证书（原版语义：certs 表唯一活动证书；面板上传/重置
+/// = `/cert/cert/reset`，M4.8）。返回 (pem, key)；行缺失/字段空 ⇒ None——
+/// **缺证书端口不启动**并在 error 列可见（不静默降级明文口）。
+pub fn get_first_cert(conn: &Connection) -> Result<Option<(String, String)>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT pem, key FROM certs ORDER BY updated_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((Some(pem), Some(key))) if !pem.trim().is_empty() && !key.trim().is_empty() => {
+            Some((pem, key))
+        }
+        _ => None,
+    })
+}
+
+/// scheduler 15min 持久化连接数（原版 `nc` 列=观测快照语义；实时值在 store）。
+pub fn set_nc(conn: &mut Connection, id: &str, nc: i32) -> Result<()> {
+    conn.execute("UPDATE servers SET nc = ?2 WHERE id = ?1", params![id, nc])?;
+    Ok(())
+}
+
+/// scheduler stats 行落库（V1 stats=全局 online/offline/delay/time；docs §B3）。
+pub fn insert_stat_row(conn: &mut Connection, online: i32, offline: i32, delay: i32) -> Result<()> {
+    conn.execute(
+        "INSERT INTO stats (online, offline, delay, time) VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)",
+        params![online, offline, delay],
+    )?;
+    Ok(())
+}
+
+/// scheduler sys_stats 30s 采样（V4 表；cpu/mem 百分比与 RSS MB，rk=实例标记）。
+pub fn insert_sys_stat(conn: &mut Connection, cpu: f64, mem: f64, rk: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sys_stats (cpu, mem, recv, trans, rk, time) VALUES (?1, ?2, 0, 0, ?3, CURRENT_TIMESTAMP)",
+        params![cpu, mem, rk],
+    )?;
+    Ok(())
+}
+
+/// scheduler currency_stats 45–60min（V4 表；cr=币种，rk=实例标记）。
+pub fn insert_currency_stat(
+    conn: &mut Connection,
+    online: i32,
+    offline: i32,
+    cr: &str,
+    rk: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO currency_stats (online, offline, cr, rk, time) VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
+        params![online, offline, cr, rk],
+    )?;
+    Ok(())
+}
+
+/// scheduler 清理窗口（docs §B3：sys_stats 保留 120min；stats/currency_stats
+/// 按 45d 保守窗——原版未明示保留期，登记对账项）。
+pub fn prune_stats_tables(conn: &mut Connection) -> Result<usize> {
+    let mut n = conn.execute(
+        "DELETE FROM sys_stats WHERE time < datetime('now', '-120 minutes')",
+        [],
+    )?;
+    n += conn.execute(
+        "DELETE FROM stats WHERE time < datetime('now', '-45 days')",
+        [],
+    )?;
+    n += conn.execute(
+        "DELETE FROM currency_stats WHERE time < datetime('now', '-45 days')",
+        [],
+    )?;
+    Ok(n)
+}
+
+/// 端口 → 币种映射（scheduler currency 聚合用）。
+pub fn list_currencies(conn: &Connection) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare("SELECT id, currency FROM servers")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// 全行快照（scheduler 判定 status=2 拉起集 + 已删端口清理 store）。
+pub fn list_startable(conn: &Connection) -> Result<Vec<ServerRow>> {
+    let sql = format!("SELECT {SERVER_COLS} FROM servers WHERE status = 2");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], map_server)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// `PUT /api/port/{id}`：补丁式更新；updated_at 刷新。

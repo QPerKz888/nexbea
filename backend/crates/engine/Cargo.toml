@@ -47,11 +47,18 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+bytes = { workspace = true }
+
 rust-embed = { workspace = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap = { workspace = true }
+sysinfo = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
@@ -61,3 +68,9 @@ time = { workspace = true, features = ["formatting", "macros"] }
 tempfile = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }
+rcgen = { workspace = true }
+proptest = { workspace = true }
+sysinfo = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
