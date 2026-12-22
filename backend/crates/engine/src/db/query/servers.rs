@@ -319,6 +319,60 @@ pub fn list_wallets_for(
     Ok(out)
 }
 
+// —————————————————————————— certs 表 CRUD（§8.2 cert 族，M4.8）——————————————————————————
+
+/// 上传/替换（id=名称；INSERT OR REPLACE=面板语义「重置证书」）。
+pub fn upsert_cert(
+    conn: &mut Connection,
+    id: &str,
+    pem: &str,
+    key: &str,
+    _now_ms: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO certs(id, pem, key, created_at, updated_at) VALUES(?1,?2,?3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        rusqlite::params![id, pem, key],
+    )?;
+    Ok(())
+}
+
+/// 清单（无 pem/key 内容；fingerprint=DER SHA-256 前 12 hex）。
+pub fn list_certs(conn: &Connection) -> Result<Vec<serde_json::Value>> {
+    let mut stmt =
+        conn.prepare("SELECT id, pem, updated_at FROM certs ORDER BY updated_at DESC")?;
+    let out = stmt
+        .query_map([], |r| {
+            let id: String = r.get(0)?;
+            let pem: Option<String> = r.get(1)?;
+            let upd: String = r.get(2)?;
+            Ok((id, pem.unwrap_or_default(), upd))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    Ok(out
+        .into_iter()
+        .map(|(id, pem, upd)| {
+            let fp = rustls_pemfile::certs(&mut std::io::Cursor::new(&pem))
+                .next()
+                .and_then(|c| c.ok())
+                .map(|der| {
+                    use sha2::Digest as _;
+                    let d = sha2::Sha256::digest(der.as_ref());
+                    d.iter()
+                        .take(6)
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            serde_json::json!({"name": id, "updated_at": upd, "fingerprint": fp})
+        })
+        .collect())
+}
+
+/// 删除；返回是否命中。
+pub fn delete_cert(conn: &mut Connection, id: &str) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM certs WHERE id=?1", rusqlite::params![id])? > 0)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

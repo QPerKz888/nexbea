@@ -133,6 +133,12 @@ impl PortRuntime {
         self.conn.load(Ordering::Relaxed) as i32
     }
 
+    /// v2 路由份额速率（f_h 抽取算力的速率源；worker 在 route_next 出账时调用）。
+    /// v1 编译单元无调用方，且 `snapshot` 的 f_h 分支恒 0（结构保证，§8.5）。
+    pub fn on_share_routed(&self, now_ms: i64, difficulty: f64) {
+        self.routed_rate.write().unwrap().push(now_ms, difficulty);
+    }
+
     pub fn snapshot(&self, now_ms: i64) -> PortStat {
         let acc = self.accepted.read().unwrap();
         let thh = acc.rate(now_ms);
@@ -170,9 +176,15 @@ pub struct WorkerRuntime {
     pub fail: AtomicI64,
     /// 本地拦截数（开关开启时；单列以便与池端拒收区分审计）。
     pub local_rejected: AtomicI64,
-    /// 路由被池拒计数（注 3 routed+1/accepted+0 的 v2 对账位；v1 恒 0）。
-    pub routed: AtomicI64,
+    /// 路由计数（v2；user/dev 两列分列，§8.5 `nexbea_routed_user/dev`；
+    /// `routed_accepted`=被池接受对账位，注 3 routed+1/accepted+0；v1 恒 0）。
+    pub routed_user: AtomicI64,
+    pub routed_dev: AtomicI64,
     pub routed_accepted: AtomicI64,
+    /// 该设备当前生效费率（§8.5 `nexbea_user_fee_bps`/`nexbea_dev_fee_bps`；
+    /// 行级可见=硬约束⑤；v1 恒 0）。
+    pub user_fee_bps: AtomicI64,
+    pub dev_fee_bps: AtomicI64,
     pub delay_milli: AtomicI64,
     pub dc: AtomicI64,
     pub online: AtomicBool,
@@ -193,8 +205,11 @@ impl WorkerRuntime {
             succ: AtomicI64::new(0),
             fail: AtomicI64::new(0),
             local_rejected: AtomicI64::new(0),
-            routed: AtomicI64::new(0),
+            routed_user: AtomicI64::new(0),
+            routed_dev: AtomicI64::new(0),
             routed_accepted: AtomicI64::new(0),
+            user_fee_bps: AtomicI64::new(0),
+            dev_fee_bps: AtomicI64::new(0),
             delay_milli: AtomicI64::new(0),
             dc: AtomicI64::new(0),
             online: AtomicBool::new(true),
@@ -221,6 +236,25 @@ impl WorkerRuntime {
             self.local_rejected.fetch_add(1, Ordering::Relaxed);
         }
         self.last_seen.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// v2 路由出账计数（worker 在 route_next 返回 UserFee/DevFee 时调用；
+    /// §8.5 `nexbea_routed_user/dev`。v1 编译单元无调用方=恒 0）。
+    pub fn on_share_routed(&self, dev: bool) {
+        if dev {
+            self.routed_dev.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.routed_user.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    /// 被路由份额被池接受（注 2 对账位；永不进费基）。
+    pub fn on_routed_accepted(&self) {
+        self.routed_accepted.fetch_add(1, Ordering::Relaxed);
+    }
+    /// 该设备当前生效费率行级展示（§8.5 `nexbea_*_fee_bps`；硬约束⑤行级可见）。
+    pub fn set_fee_bps(&self, user_bps: i64, dev_bps: i64) {
+        self.user_fee_bps.store(user_bps, Ordering::Relaxed);
+        self.dev_fee_bps.store(dev_bps, Ordering::Relaxed);
     }
 
     pub fn to_wire(&self, now_ms: i64) -> WorkerWire {
@@ -260,11 +294,12 @@ impl WorkerRuntime {
             status: if online { 2 } else { 0 },
             online,
             offline: !online,
-            nexbea_user_fee_bps: 0,
-            nexbea_dev_fee_bps: 0,
-            // v1：路由恒 0（§2.3 兼容契约豁免的观测字段面；v2 路由=M4 经 fee:: 写入）
-            nexbea_routed_user: self.routed.load(Ordering::Relaxed),
-            nexbea_routed_dev: 0,
+            // v1：这些原子恒 0（§2.3 兼容契约豁免的观测字段面——`fee/` 不在
+            // 编译单元，无任何写入路径；v2 由 proxy worker 经 fee:: 写入）。
+            nexbea_user_fee_bps: self.user_fee_bps.load(Ordering::Relaxed) as i32,
+            nexbea_dev_fee_bps: self.dev_fee_bps.load(Ordering::Relaxed) as i32,
+            nexbea_routed_user: self.routed_user.load(Ordering::Relaxed),
+            nexbea_routed_dev: self.routed_dev.load(Ordering::Relaxed),
             nexbea_routed_accepted: self.routed_accepted.load(Ordering::Relaxed),
         }
     }

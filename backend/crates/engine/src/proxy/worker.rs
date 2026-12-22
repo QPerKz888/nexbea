@@ -39,6 +39,13 @@ use crate::stats::store::{PortRuntime, WorkerRuntime};
 
 /// 主备切换总预算（蓝本 §8 M2：断主池 3s 内切备池；留裕量给重放+首帧）。
 pub const FAILOVER_BUDGET: Duration = Duration::from_millis(2200);
+/// 首次上游建连「瞬态忙」重试预算（超时/ENOBUFS/EADDRNOTAVAIL：对端调度慢或
+/// 本机 TCP 资源紧张，值得在矿机握手窗口（默认 10s）内等待恢复；首连被杀 ⇒
+/// 矿机已整段写入的 submit 零回执=T3 守恒红线）。
+const INIT_UP_CONNECT_BUDGET: Duration = Duration::from_secs(6);
+/// 首次上游建连「瞬时被拒」重试预算：backlog 溢出 RST 与死端口不可区分，取
+/// 「显著小于 all-pools-dead 的 5s 错误帧窗」，死池仍快速终态、活池扛过风暴。
+const INIT_UP_REFUSED_BUDGET: Duration = Duration::from_millis(1500);
 /// 上游单帧写超时（对端僵死时按 IO 错误走切换）。
 const UP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,6 +63,29 @@ pub enum SessionState {
     Working,
     UpLost,
     Closing,
+}
+
+/// v2 会话级 fee 通道（§3.3 注 2/注 5；整块 cfg 门控——v1 编译单元零引用
+/// `nexbea::fee::`，与 §2.3 符号/字节门自洽）。
+#[cfg(feature = "v2")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeeAcct {
+    User,
+    Dev,
+}
+
+/// 每会话一份（= 每专属上游连接一份，§7.5.1）：累加条目借用 + 难度域 +
+/// 路由回执映射。断线不清除条目本体（宿主在 FeeAccumStore，注 6）。
+#[cfg(feature = "v2")]
+struct SessionFee {
+    ctx: crate::fee::AttachedFee,
+    chan: crate::fee::channel::ChannelState,
+    /// fee authorize 已写出待 ack（=注 5 归属窗口）。
+    pending_auth: Vec<(Id, FeeAcct)>,
+    /// dev 账号被池拒 ⇒ 本会话开发费停用（宁少收，不重试轰炸）。
+    dev_disabled: bool,
+    /// 路由 submit 的上游 id → (去向, 矿工原 id)（注 2：id 改写 + 回执映射）。
+    routed: HashMap<Id, (crate::fee::accumulator::Route, Id)>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +150,11 @@ pub struct Session {
     /// 当前上游连接是否收到过至少一帧：无帧即断=池拒接（up_rejected），
     /// 有帧后断=运行期断开（up_closed）——§7.5.1 池侧风控两口径分离。
     saw_upstream_frame: bool,
+
+    /// v2 fee 路由通道（None=本端口无生效费率行/未启用；§3.2 INV-1 短路 ⇒
+    /// ShareRouter 从未构造，platform_purity T10 的判据）。v1 无此字段。
+    #[cfg(feature = "v2")]
+    fee: Option<SessionFee>,
 }
 
 impl Session {
@@ -172,6 +207,8 @@ impl Session {
             was_online: false,
             gate,
             saw_upstream_frame: false,
+            #[cfg(feature = "v2")]
+            fee: None,
         }
     }
 
@@ -180,6 +217,351 @@ impl Session {
     }
     fn now_ms(&self) -> i64 {
         crate::app::now_ms()
+    }
+
+    // —————————————————— v2 fee 路由（§3.3；全块 cfg 门控） ——————————————————
+
+    /// 矿工 authorize 被池接受后挂载 fee 通道（INV-1 生效行判据在
+    /// [`crate::fee::FeeAccess::attach`]：无生效行 ⇒ None ⇒ **不构造**
+    /// ShareRouter；T4/T6/T10 ctor==0 自证）。
+    #[cfg(feature = "v2")]
+    async fn fee_attach(&mut self) {
+        if self.fee.is_some() {
+            return;
+        }
+        let Some(access) = self.deps.fee.clone() else {
+            return;
+        };
+        let Some(worker_key) = self.username.clone() else {
+            return;
+        };
+        let sid: &str = &self.spec.server_id;
+        let Some(ctx) = access.attach(sid, &worker_key).await else {
+            return; // INV-1 短路：零改派、零 authorize、零 ledger
+        };
+        if let Some(w) = &self.worker {
+            // §8.5 行级费率可见（硬约束⑤）
+            w.set_fee_bps(ctx.user_bps as i64, ctx.dev_bps as i64);
+        }
+        let mut sf = SessionFee {
+            ctx,
+            chan: crate::fee::channel::ChannelState::default(),
+            pending_auth: Vec::new(),
+            dev_disabled: false,
+            routed: HashMap::new(),
+        };
+        self.fee_send_fee_authorizes(&mut sf).await;
+        self.fee = Some(sf);
+    }
+
+    /// 矿工 authorize params[1]（密码占位透传；缺省 "x"）。
+    #[cfg(feature = "v2")]
+    fn miner_auth_password(&self) -> String {
+        self.auth_params
+            .as_ref()
+            .and_then(|p| p.as_array())
+            .and_then(|a| a.get(1))
+            .and_then(|v| v.as_str())
+            .unwrap_or("x")
+            .to_string()
+    }
+
+    /// 在同一条专属上游连接上 authorize fee 账号（注 2：钱包名=addr+suffix；
+    /// 同池多账号授权=stratum 标准行为）。dev 档>0 时追加第二个账号。
+    /// 密码沿用矿工 authorize 的 password 参数（同池同类账号）。
+    #[cfg(feature = "v2")]
+    async fn fee_send_fee_authorizes(&mut self, sf: &mut SessionFee) {
+        sf.chan.fee_authorized = false;
+        sf.chan.awaiting_fee_diff = false;
+        sf.pending_auth.clear();
+        let password = self.miner_auth_password();
+        let uid = self.alloc_proxy_id();
+        sf.pending_auth.push((Id::Num(uid), FeeAcct::User));
+        let frame =
+            crate::fee::channel::build_fee_authorize(uid, &sf.ctx.user_fee_username, &password);
+        if !self.write_up(frame).await {
+            sf.pending_auth.clear();
+            return;
+        }
+        if sf.ctx.dev_bps > 0 && !sf.dev_disabled {
+            if let Some(dev_user) = sf.ctx.dev_fee_username.clone() {
+                let did = self.alloc_proxy_id();
+                sf.pending_auth.push((Id::Num(did), FeeAcct::Dev));
+                let frame = crate::fee::channel::build_fee_authorize(did, &dev_user, &password);
+                let _ = self.write_up(frame).await; // 失败不致命：User 域已建立
+            }
+        }
+    }
+
+    /// fee authorize ack（注 5：ack 到达=归属窗口关闭点之一）。
+    #[cfg(feature = "v2")]
+    async fn fee_on_auth_ack(&mut self, id: &Id, accepted: bool) {
+        let mut sf = match self.fee.take() {
+            Some(sf) => sf,
+            None => return,
+        };
+        let acct = sf
+            .pending_auth
+            .iter()
+            .position(|(i, _)| i == id)
+            .map(|k| sf.pending_auth.remove(k).1);
+        let Some(acct) = acct else {
+            self.fee = Some(sf);
+            return;
+        };
+        match acct {
+            FeeAcct::User => {
+                sf.chan.on_fee_auth_ack(accepted);
+                if !accepted {
+                    // 池拒 fee 账号 ⇒ 本会话零路由（矿工路径零影响，INV-4）。
+                    tracing::debug!(
+                        worker = %sf.ctx.user_fee_username,
+                        "fee authorize rejected by pool; routing disabled for this session"
+                    );
+                }
+            }
+            FeeAcct::Dev => {
+                if !accepted {
+                    sf.dev_disabled = true;
+                    // 开发费停用=少收方向；恢复=下次会话（宁少收不重试，注 5 同族）。
+                    sf.ctx.entry.lock().unwrap().set_rates(sf.ctx.user_bps, 0);
+                }
+            }
+        }
+        if let Some(w) = &self.worker {
+            let (u, d) = sf.ctx.entry.lock().unwrap().rates();
+            w.set_fee_bps(u as i64, d as i64);
+        }
+        self.fee_pause_transition(&mut sf).await;
+        self.fee = Some(sf);
+    }
+
+    /// 暂停态转移 ⇒ `fee_channel_diff_mismatch` 审计（进入/退出各一条，注 5）
+    /// + 黄条数据源（披露区块读 counters）。
+    #[cfg(feature = "v2")]
+    async fn fee_pause_transition(&mut self, sf: &mut SessionFee) {
+        let Some(ev) = sf.chan.transition_event() else {
+            return;
+        };
+        let Some(access) = self.deps.fee.clone() else {
+            return;
+        };
+        let (entered, reason) = match ev {
+            crate::fee::channel::PauseTransition::Entered { reason } => (true, reason),
+            crate::fee::channel::PauseTransition::Exited => (false, "resumed"),
+        };
+        access.note_channel_pause(
+            &self.spec.server_id,
+            &sf.ctx.user_fee_username,
+            sf.ctx.user_bps,
+            sf.ctx.dev_bps,
+            entered,
+            reason,
+        );
+    }
+
+    /// 提交路由决策（§3.3 route_next + 注 2 换身份不改 job + 注 5 d_fee 本地校验）。
+    /// 返回 true=该 submit 已按 fee 身份处理（路由成功/忙回执/丢失回执），
+    /// false=走矿工原路径（含 refund 后回落）。
+    #[cfg(feature = "v2")]
+    async fn fee_try_route(&mut self, msg: &Msg, miner_id: Id) -> bool {
+        use crate::fee::accumulator::Route;
+        let mut sf = match self.fee.take() {
+            Some(sf) => sf,
+            None => return false,
+        };
+        // 通道未就绪（authorize 未 ack / 被拒 / 池暂停）⇒ Miner（宁少收，注 5）
+        if !(sf.chan.fee_authorized && !sf.chan.routing_paused()) {
+            self.fee = Some(sf);
+            return false;
+        }
+        let route = sf.ctx.entry.lock().unwrap().route_next(false);
+        if route == Route::Miner {
+            self.fee = Some(sf);
+            return false;
+        }
+        // 选取 fee 身份（UserFee=操作者钱包；DevFee=平台钱包——same_as_user
+        // 同连接同池，§3.2 跨池约束）
+        let username: String = match route {
+            Route::UserFee => sf.ctx.user_fee_username.clone(),
+            Route::DevFee => match (&sf.ctx.dev_fee_username, sf.dev_disabled) {
+                (Some(u), false) => u.clone(),
+                _ => {
+                    crate::fee::FeeAccess::refund_route(&sf.ctx.entry, route);
+                    self.fee = Some(sf);
+                    return false;
+                }
+            },
+            Route::Miner => unreachable!(),
+        };
+        // 注 5：被路由份额的本地校验用 d_fee（校验对象=它以 fee 身份提交的份额）
+        if self.spec.reject_invalid_shares {
+            if let Some(params) = msg.submit_params() {
+                let d_fee = sf.chan.d_fee.or(self.session_diff);
+                let low = self.spec.low_diff_check;
+                if let Some(reason) = util::check_submit_invalid(&params, d_fee, low) {
+                    // 不可提交 ⇒ 归还额度、份额走矿工原路（由池裁决，回执如实）
+                    crate::fee::FeeAccess::refund_route(&sf.ctx.entry, route);
+                    tracing::debug!(
+                        "routed share invalid under d_fee ({reason}); fell to miner path"
+                    );
+                    self.fee = Some(sf);
+                    return false;
+                }
+            }
+        }
+        // 改写提交身份：params[0]=fee 账号 + 全新上游 id（矿工原 id ↔ 上游新 id
+        // 映射=routed 表；注 2「代理改写 JSON-RPC id 后发出」）
+        let rid = self.alloc_proxy_id();
+        let frame = rewrite_submit_identity(msg, &username, rid);
+        sf.routed.insert(Id::Num(rid), (route, miner_id.clone()));
+        // 行级计数（§8.5 nexbea_routed_user/dev；f_h 速率）
+        if let Some(w) = &self.worker {
+            w.on_share_routed(route == Route::DevFee);
+        }
+        let diff = self.session_diff.unwrap_or(1.0);
+        self.port_rt.on_share_routed(self.now_ms(), diff);
+        // 发送：重放期入队（帧自包含=新 id+fee 身份，重放安全）；队列满=忙回执
+        // （对矿工原 id！）+撤销映射+归还额度；写失败=一条诚实丢失回执，不重投。
+        let mut send_failed = false;
+        if self.replaying || self.up.is_none() {
+            if self.replay_queue.len() >= REPLAY_QUEUE_MAX {
+                sf.routed.remove(&Id::Num(rid));
+                crate::fee::FeeAccess::refund_route(&sf.ctx.entry, route);
+                let busy = error_reply(Some(miner_id), 20, "upstream reconnecting", "busy");
+                self.write_down(&busy).await;
+                self.fee = Some(sf);
+                return true;
+            }
+            self.replay_queue.push_back(frame);
+        } else if !self.write_up(frame).await {
+            send_failed = true;
+        }
+        if send_failed {
+            // write_up 已按连接粒度计数；该条从未抵达池 ⇒ 结果未知≠静默：
+            // 对矿工原 id 发一条诚实丢失回执（注 3 同族；无第二次提交）。
+            sf.routed.remove(&Id::Num(rid));
+            sf.ctx
+                .entry
+                .lock()
+                .unwrap()
+                .mark_routed_accepted(route, false);
+            let lost = error_reply(
+                Some(miner_id),
+                21,
+                "upstream connection lost",
+                "fee submit not sent",
+            );
+            self.write_down(&lost).await;
+        }
+        self.fee = Some(sf);
+        true
+    }
+
+    /// 池对 routed submit 的应答 → 改写回矿工原 id 逐条如实转发（注 2/注 3）。
+    /// 返回 Some(bool)=已处理（true=继续会话，false=断会话）。
+    #[cfg(feature = "v2")]
+    async fn fee_on_routed_response(&mut self, id: &Id, msg: &Msg) -> Option<bool> {
+        let mut sf = self.fee.take()?;
+        let Some((route, miner_id)) = sf.routed.remove(id) else {
+            // 非 routed 应答（矿工原 submit / subscribe / fee authorize）：
+            // 归还借用，交回主路径处理。
+            self.fee = Some(sf);
+            return None;
+        };
+        let accepted = msg.response_accepted() == Some(true);
+        crate::fee::FeeAccess::on_routed_ack(&sf.ctx.entry, route, accepted);
+        if accepted {
+            if let Some(w) = &self.worker {
+                w.on_routed_accepted();
+            }
+        }
+        // 回执同构转发：池应答原样、仅 id 映射回矿工原 id（既不额外沉默也不
+        // 额外美化；池的 result:false+error 原文透传——红线⑤/E3）。
+        // 记账语义（注 3）：被拒份额**不回滚 acc、不向矿工账户补投第二次
+        // submit**；账损在该矿工（费率抽取的固有成本，披露区块两列可对账）。
+        let frame = rewrite_id(msg, &miner_id);
+        let cont = self.write_down(&frame).await;
+        self.fee = Some(sf);
+        Some(cont)
+    }
+
+    /// 池帧归属嗅探（注 5 唯一实现点）：窗口内 set_difficulty/set_extranonce
+    /// 归 fee 域并吞帧；返回 true=吞帧（不转发矿工、结束本帧处理）。
+    #[cfg(feature = "v2")]
+    async fn fee_sniff_pool_frame(&mut self, msg: &Msg) -> bool {
+        let Some(mut sf) = self.fee.take() else {
+            return false;
+        };
+        // 归属窗=fee ack 后开、首个 diff/extranonce/notify 关（channel.rs 唯一规则）
+        let in_window = sf.chan.awaiting_fee_diff;
+        let mut swallowed = false;
+        let mut miner_diff: Option<f64> = None;
+        if let Some(d) = msg.set_difficulty() {
+            match sf.chan.on_set_difficulty(d, in_window) {
+                Some(dm) => miner_diff = Some(dm),
+                None => swallowed = true,
+            }
+        } else if msg.method() == Some("mining.set_extranonce") {
+            swallowed = !sf.chan.on_set_extranonce(in_window);
+        } else if msg.method() == Some("mining.notify") {
+            // job 以（新）extranonce1 重建 ⇒ extranonce 暂停解除（注 5）
+            sf.chan.on_notify();
+        } else {
+            self.fee = Some(sf);
+            return false;
+        }
+        self.fee_pause_transition(&mut sf).await;
+        self.fee = Some(sf);
+        if let Some(dm) = miner_diff {
+            self.session_diff = Some(dm);
+        }
+        swallowed
+    }
+
+    /// 切换/收尾：routed 在途的诚实回执（矿工原 id；结果未知≠静默）+
+    /// 注 5/§7.5.1 难度域随连接复位。
+    #[cfg(feature = "v2")]
+    async fn fee_flush_lost(&mut self) {
+        let Some(mut sf) = self.fee.take() else {
+            return;
+        };
+        let drained: Vec<(Id, crate::fee::accumulator::Route)> = sf
+            .routed
+            .values()
+            .map(|(route, miner_id)| (miner_id.clone(), *route))
+            .collect();
+        sf.routed.clear();
+        for (miner_id, route) in drained {
+            // 对账口径：routed+1/accepted+0（注 3；counters.routed_rejected++）
+            sf.ctx
+                .entry
+                .lock()
+                .unwrap()
+                .mark_routed_accepted(route, false);
+            let frame = error_reply(
+                Some(miner_id),
+                21,
+                "upstream connection lost",
+                "no response before switch",
+            );
+            let _ = self.write_down(&frame).await;
+        }
+        // 难度域复位（§7.5.1：主备切换发生在该会话自己的连接上）
+        sf.chan.reset_for_new_connection();
+        sf.pending_auth.clear();
+        self.fee = Some(sf);
+    }
+
+    /// 主备切换重放成功后：在新连接上重新 authorize fee 账号（§7.5.1
+    /// 「fee 账号 authorize 随之复位」；注 5 域随连接重建）。
+    #[cfg(feature = "v2")]
+    async fn fee_reauth_after_failover(&mut self) {
+        let Some(mut sf) = self.fee.take() else {
+            return;
+        };
+        self.fee_send_fee_authorizes(&mut sf).await;
+        self.fee = Some(sf);
     }
 
     // —————————————————— 主循环 ——————————————————
@@ -196,15 +578,24 @@ impl Session {
         loop {
             let ev = {
                 let up_opt = self.up.as_mut();
+                // stop 臂不用 `if *stop.borrow()` 守卫：守卫在 select 构造
+                // 时定格，空闲会话会永久错过 stop 翻转（server.rs 同注）。
                 tokio::select! {
                     biased;
-                    _ = stop.changed(), if *stop.borrow() => Ev::Stop,
+                    c = stop.changed() => {
+                        if c.is_ok() && *stop.borrow() {
+                            Ev::Stop
+                        } else {
+                            Ev::Nop
+                        }
+                    }
                     r = read_opt(up_opt) => Ev::Up(r),
                     r = self.down.read_line() => Ev::Down(r),
                 }
             };
             let mut cont = match ev {
                 Ev::Stop => false,
+                Ev::Nop => true,
                 Ev::Down(r) => self.on_down_line(r).await,
                 Ev::Up(r) => self.on_up_line(r).await,
             };
@@ -225,7 +616,12 @@ impl Session {
         let timeout = Duration::from_secs(self.deps.cfg.handshake_timeout_secs.max(1));
         let first = tokio::select! {
             biased;
-            _ = stop.changed(), if *stop.borrow() => return Err(()),
+            c = stop.changed() => {
+                // Init 相位收到任何 stop 翻转即断（true=停机；false=防御：
+                // 首帧超时窗本就短，不值得重挂）
+                let _ = c;
+                return Err(());
+            }
             r = tokio::time::timeout(timeout, self.down.read_line()) => {
                 match r {
                     Ok(Ok(Some(line))) => line,
@@ -360,6 +756,13 @@ impl Session {
                             return true;
                         }
                     }
+                }
+                // v2 fee 路由决策（§3.3：每次提交至多路由 1 条；无效份额已在
+                // 上方拦截 ⇒ 进累加器流水线的只有本地有效份额；池端结果仍如实
+                // 回执，守恒式 pool.accepted+rejected==submitted 不变，T15 断言）。
+                #[cfg(feature = "v2")]
+                if self.fee.is_some() && self.fee_try_route(&msg, id.clone()).await {
+                    return true;
                 }
                 if self.forward_pending.len() >= INFLIGHT_MAX {
                     let frame = error_reply(Some(id), 20, "too many pending shares", "busy");
@@ -505,12 +908,40 @@ impl Session {
         };
         if msg.is_response() {
             if let Some(id) = msg.id() {
+                // v2 fee 路由：先判「代理改写 id 的 routed submit 应答」与「fee
+                // authorize 应答」（注 2 的 id 映射 + 注 5 归属窗口），再回主路径。
+                #[cfg(feature = "v2")]
+                if self.fee.is_some() {
+                    if let Some(cont) = self.fee_on_routed_response(&id, &msg).await {
+                        return cont;
+                    }
+                    // fee authorize 应答（id ∈ pending_auth 时消费，否则交回主路径）
+                    if self.fee_has_pending_auth_id(&id) {
+                        self.fee_on_auth_ack(&id, msg.response_accepted() == Some(true))
+                            .await;
+                        return true;
+                    }
+                }
                 if let Some(kind) = self.proxy_pending.remove(&id) {
                     return self.on_replay_ack(kind, &msg, &line).await;
                 }
             }
         }
         // 方法帧：观测性 sniff（不改写、不改难度）
+        #[cfg(feature = "v2")]
+        {
+            if self.fee.is_some() && self.fee_sniff_pool_frame(&msg).await {
+                // 注 5：归 fee 账号的 set_difficulty/set_extranonce 帧 → 吞下，
+                // 永不转发矿工侧（对矿工伪造难度=红线⑤）。
+                return true;
+            }
+            if self.fee.is_none() {
+                if let Some(d) = msg.set_difficulty() {
+                    self.session_diff = Some(d);
+                }
+            }
+        }
+        #[cfg(not(feature = "v2"))]
         if let Some(d) = msg.set_difficulty() {
             self.session_diff = Some(d);
         }
@@ -523,6 +954,14 @@ impl Session {
             }
         }
         self.write_down(&line).await
+    }
+
+    /// v2：id 是否落在 fee authorize 归属窗（pending_auth）。
+    #[cfg(feature = "v2")]
+    fn fee_has_pending_auth_id(&self, id: &Id) -> bool {
+        self.fee
+            .as_ref()
+            .is_some_and(|sf| sf.pending_auth.iter().any(|(i, _)| i == id))
     }
 
     async fn account_response(&mut self, kind: PendingKind, ts: u64, msg: &Msg) {
@@ -540,6 +979,10 @@ impl Session {
                     }
                     self.state = SessionState::Working;
                     self.register_worker();
+                    // v2：矿工身份就绪后挂载 fee 通道（INV-1 生效行判据 → 无
+                    // 生效行则 None，ShareRouter 永不构造）。
+                    #[cfg(feature = "v2")]
+                    self.fee_attach().await;
                 }
             }
             PendingKind::Submit => {
@@ -551,6 +994,20 @@ impl Session {
                         self.port_rt.on_share_accepted(now, diff, delay);
                         if let Some(w) = &self.worker {
                             w.on_share_accepted(now, diff, delay);
+                        }
+                        // v2：本条=路由判定 Miner 且被池接受 → 记账基数 A++。
+                        // §3.3 伪码冻结/封顶 + §3.5 Suspended 入队欠账。
+                        #[cfg(feature = "v2")]
+                        {
+                            let held = self
+                                .fee
+                                .as_ref()
+                                .map(|sf| (sf.ctx.entry.clone(), sf.chan.routing_paused()));
+                            if let (Some(access), Some((entry, paused))) =
+                                (self.deps.fee.clone(), held)
+                            {
+                                access.on_miner_share_accepted(&entry, paused);
+                            }
                         }
                     }
                     _ => {
@@ -611,6 +1068,14 @@ impl Session {
                     }
                     self.state = SessionState::Working;
                     self.register_worker();
+                    // v2：重放 authorize 成功 ⇒ 新连接上重新 authorize fee 账号
+                    //（§7.5.1 复位语义；首连丢失 ack 的边缘路径则首次挂载）。
+                    #[cfg(feature = "v2")]
+                    if self.fee.is_some() {
+                        self.fee_reauth_after_failover().await;
+                    } else {
+                        self.fee_attach().await;
+                    }
                     if self.awaiting_auth_ack {
                         if let Some(aid) = self.miner_auth_id.clone() {
                             self.awaiting_auth_ack = false;
@@ -666,33 +1131,66 @@ impl Session {
             .collect()
     }
 
-    async fn connect_pool_at(&mut self, idx: usize) -> Option<Conn> {
-        let p = self.pools[idx].as_ref()?;
+    /// Err(PoolConnectRetry)=失败类别（Extended=瞬态忙/资源紧张；Brief=瞬时
+    /// 被拒含 backlog RST；None=确定性失败）。
+    async fn connect_pool_at(
+        &mut self,
+        idx: usize,
+    ) -> Result<Conn, super::connection::PoolConnectRetry> {
+        use super::connection::{pool_connect_retry_class, PoolConnectRetry};
+        let p = match self.pools[idx].as_ref() {
+            Some(p) => p,
+            None => return Err(PoolConnectRetry::None),
+        };
         match connect_pool(&p.addr, p.tls, &self.deps.tls_client).await {
-            Ok(c) => Some(c),
+            Ok(c) => Ok(c),
             Err(e) => {
+                let cls = pool_connect_retry_class(&e);
                 self.guards()
                     .up_connect_fail
                     .fetch_add(1, Ordering::Relaxed);
                 tracing::warn!("Pool address {} connect error, try next: {e}", p.addr);
-                None
+                Err(cls)
             }
         }
     }
 
     /// 首次建连（Init 相位）：primary 失败即试 backup（§B4 建连探测）。
+    /// 瞬态失败按类别在预算内重试：Extended（超时/ENOBUFS/EADDRNOTAVAIL）用
+    /// [`INIT_UP_CONNECT_BUDGET`]；纯被拒（含真实池 accept 风暴下的 backlog
+    /// RST）用 [`INIT_UP_REFUSED_BUDGET`]——必须远小于下游错误帧等待窗，
+    /// 保住 §B4「死端口快速探测」与 all-pools-dead 的时序契约。首连被杀会
+    /// 吞掉矿机已整段写入的 submit（T3 零吞帧红线），故值得短暂等待恢复。
     async fn ensure_up_initial(&mut self) -> bool {
-        for idx in 0..self.pools.len() {
-            if self.pools[idx].is_none() {
-                continue;
+        use super::connection::PoolConnectRetry as R;
+        let started = Instant::now();
+        loop {
+            let mut ext = false;
+            let mut brief = false;
+            for idx in 0..self.pools.len() {
+                match self.connect_pool_at(idx).await {
+                    Ok(c) => {
+                        self.up = Some(c);
+                        self.active_pool = idx;
+                        return true;
+                    }
+                    Err(R::Extended) => ext = true,
+                    Err(R::Brief) => brief = true,
+                    Err(R::None) => {}
+                }
             }
-            if let Some(c) = self.connect_pool_at(idx).await {
-                self.up = Some(c);
-                self.active_pool = idx;
-                return true;
+            let retry = if ext {
+                started.elapsed() < INIT_UP_CONNECT_BUDGET
+            } else if brief {
+                started.elapsed() < INIT_UP_REFUSED_BUDGET
+            } else {
+                false
+            };
+            if !retry {
+                return false;
             }
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        false
     }
 
     /// 运行期 IO 错误 ⇒ UpLost：原位重建 + 重放 subscribe/authorize（§7.5.1）。
@@ -700,6 +1198,9 @@ impl Session {
     async fn failover(&mut self) -> bool {
         // 在途 submit 的诚实回执（结果未知 ≠ 静默；回执 reason 明示、计 fail）
         self.flush_pending_submits_lost().await;
+        // v2：fee 路由在途 submit 同口径诚实回执 + 难度域/authorize 复位（注 3/§7.5.1）
+        #[cfg(feature = "v2")]
+        self.fee_flush_lost().await;
         self.up = None;
         self.state = SessionState::UpLost;
         self.authorized = false;
@@ -715,7 +1216,7 @@ impl Session {
         let start_bad = self.active_pool;
         loop {
             for idx in self.pool_candidates(start_bad) {
-                if let Some(c) = self.connect_pool_at(idx).await {
+                if let Ok(c) = self.connect_pool_at(idx).await {
                     self.up = Some(c);
                     self.active_pool = idx;
                     self.saw_upstream_frame = false;
@@ -844,6 +1345,13 @@ impl Session {
             w.online.store(false, Ordering::Relaxed);
         }
         self.port_rt.on_session_close(self.was_online);
+        // 掉线告警（M4.8 webhook）：本会话结束且该端口在线数归零 ⇒ 非阻塞
+        // 入队（NotifyHandle 内部抑制窗防抖动风暴；未配置 URL=零出站）。
+        if self.port_rt.conn() == 0 {
+            self.deps
+                .notify
+                .port_offline(&self.spec.server_id, &format!("port {}", self.spec.port));
+        }
     }
 
     /// 重放结束后按序 flush 缓冲帧；池端对重放静默超预算 ⇒ 再切。
@@ -872,6 +1380,8 @@ enum Ev {
     Down(LineResult),
     Up(LineResult),
     Stop,
+    /// watch 的非停机变更（单通道语义下不发生；防御分支=本轮空转）。
+    Nop,
 }
 
 async fn read_opt(c: Option<&mut Conn>) -> LineResult {
@@ -881,7 +1391,7 @@ async fn read_opt(c: Option<&mut Conn>) -> LineResult {
     }
 }
 
-fn build_request(id: u64, method: &str, params: Value) -> Bytes {
+pub(crate) fn build_request(id: u64, method: &str, params: Value) -> Bytes {
     let body = serde_json::json!({"id": id, "method": method, "params": params});
     let mut v = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     v.push(b'\n');
@@ -890,7 +1400,7 @@ fn build_request(id: u64, method: &str, params: Value) -> Bytes {
 
 /// 本地合成帧：保留池端 ack 的全部字段，仅 `id` 替换为矿工原 id（模块头有
 /// 唯一改写例外的语义说明）。
-fn rewrite_id(msg: &Msg, miner_id: &Id) -> Vec<u8> {
+pub(crate) fn rewrite_id(msg: &Msg, miner_id: &Id) -> Vec<u8> {
     let mut v = msg.json.clone();
     v["id"] = match miner_id {
         Id::Num(n) => Value::from(*n),
@@ -903,6 +1413,24 @@ fn rewrite_id(msg: &Msg, miner_id: &Id) -> Vec<u8> {
 
 fn now_ts() -> u64 {
     crate::app::now_ms() as u64
+}
+
+/// v2 注 2：换身份转发 = params[0]（username）替换为 fee 账号 + `id` 改写为代理
+/// 上游新 id；其余字段（job/extranonce2/nonce/time 等）**逐字节保留**——被路由
+/// 份额与原矿工份额共用同一 job，物理上不可跨池重放（§3.2 跨池约束）。
+/// 回执映射在会话 `SessionFee::routed`（上游新 id ↔ 矿工原 id）。
+#[cfg(feature = "v2")]
+pub(crate) fn rewrite_submit_identity(msg: &Msg, fee_username: &str, new_id: u64) -> Bytes {
+    let mut v = msg.json.clone();
+    if let Some(arr) = v.get_mut("params").and_then(|p| p.as_array_mut()) {
+        if !arr.is_empty() {
+            arr[0] = Value::String(fee_username.to_string());
+        }
+    }
+    v["id"] = Value::from(new_id);
+    let mut out = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
+    out.push(b'\n');
+    Bytes::from(out)
 }
 
 #[cfg(test)]

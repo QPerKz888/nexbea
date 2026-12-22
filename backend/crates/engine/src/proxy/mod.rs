@@ -50,4 +50,11 @@ pub struct ProxyDeps {
     /// 池侧 TLS 客户端（验证常开；根库=webpki-roots+追加 CA）。
     pub tls_client: Arc<rustls::ClientConfig>,
     pub cfg: Arc<crate::config::proxy_toml::ProxySection>,
+    /// v2 fee 装配句柄（§3；None=未启用抽水面 ⇒ 会话级 ShareRouter 永不构造，
+    /// INV-1/T4/T10 短路自证）。v1 编译单元无本字段（§2.2 代码级隔离）。
+    #[cfg(feature = "v2")]
+    pub fee: Option<Arc<crate::fee::FeeAccess>>,
+    /// 告警出站句柄（M4.8 webhook；全构建——掉线通知不是抽水面）。
+    /// disabled() 句柄=零出站（测试/未装配面）。
+    pub notify: Arc<crate::notify::NotifyHandle>,
 }

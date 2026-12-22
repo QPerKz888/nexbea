@@ -65,6 +65,15 @@ impl GovernorGate {
         }
     }
 
+    /// 独立配额桶（§4.4 pending-coin=60/min/IP 等「与登录互不影响」的公开面）。
+    pub fn with_quota(per_minute: u32, burst: u32) -> Self {
+        let q = Quota::per_minute(NonZeroU32::new(per_minute.max(1)).expect("quota≥1"))
+            .allow_burst(NonZeroU32::new(burst.max(1)).expect("burst≥1"));
+        Self {
+            limiter: LoginLimiter::keyed(q),
+        }
+    }
+
     /// 参数表 #6：每 60s 回收不活跃桶（面板登录速率低时桶数量恒定小）。
     pub fn spawn_retain_task(gate: std::sync::Arc<GovernorGate>) {
         tokio::spawn(async move {

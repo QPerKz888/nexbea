@@ -16,7 +16,7 @@ npm run type-check # vue-tsc --noEmit
 ## 与 engine 的关系（交付链）
 
 - `engine/src/web/embed.rs`：`#[folder = "../../../frontend/dist"]`。
-  - **release 发行**：构建前必须先 `npm run build`（CI/发布脚本顺序：frontend build → cargo build --release）；
+  - **release 发行**：构建前必须先 `npm run build`（CI/发布脚本顺序：frontend build → cargo build --release --no-default-features --features v1；M4.7 起 feature 轨道须显式点名，发行轨按需 v1|v2|platform）；
     内嵌资源经 `compression` 特性压缩进二进制，运行期零外部文件依赖。
   - **本地 dev（改前端免重编 Rust）**，二选一：
     1. debug 构建天然 `debug-embed`：直读磁盘 `frontend/dist`，`npm run build` 后重启面板即见；

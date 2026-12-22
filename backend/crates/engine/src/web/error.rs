@@ -9,6 +9,10 @@ pub struct ApiError {
     pub message: String,
     /// 429/423 的 Retry-After 秒（§7.2/§7.4）。
     pub retry_after_secs: Option<u64>,
+    /// 结构化响应体（§4.3 校验类 400 需回 `issues[]` 数组；Some 时替代
+    /// `{"message": text}` 信封直出该 JSON——仍是「裸 JSON + message 键」契约的
+    /// 超集：调用方保证体内含 `message` 键）。
+    pub json_body: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -17,6 +21,16 @@ impl ApiError {
             status,
             message: message.into(),
             retry_after_secs: None,
+            json_body: None,
+        }
+    }
+    /// 结构化错误体（§4.3：400 + 逐字段 issues[]，面板表单逐字段反馈）。
+    pub fn new_json(status: StatusCode, body: serde_json::Value) -> Self {
+        Self {
+            status,
+            message: String::new(),
+            retry_after_secs: None,
+            json_body: Some(body),
         }
     }
     pub fn with_retry(status: StatusCode, message: impl Into<String>, secs: u64) -> Self {
@@ -24,6 +38,7 @@ impl ApiError {
             status,
             message: message.into(),
             retry_after_secs: Some(secs),
+            json_body: None,
         }
     }
     pub fn unauthorized(msg: impl Into<String>) -> Self {
@@ -53,7 +68,10 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut resp = axum::Json(serde_json::json!({ "message": self.message })).into_response();
+        let payload = self
+            .json_body
+            .unwrap_or_else(|| serde_json::json!({ "message": self.message }));
+        let mut resp = axum::Json(payload).into_response();
         *resp.status_mut() = self.status;
         if let Some(secs) = self.retry_after_secs {
             if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {

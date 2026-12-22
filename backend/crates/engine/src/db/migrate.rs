@@ -13,8 +13,8 @@ pub const DB_FILE_NAME: &str = "0.d1";
 
 refinery::embed_migrations!("migrations");
 
-/// 最新迁移版本（T1 断言 =17）。
-pub const LATEST_VERSION: u32 = 17;
+/// 最新迁移版本（T1 断言；V19=panel_settings，M4.8）。
+pub const LATEST_VERSION: u32 = 19;
 
 /// 在给定连接上跑全部未应用迁移，返回应用的版本号列表。
 pub fn run(conn: &mut Connection) -> Result<Vec<u32>> {
@@ -28,7 +28,10 @@ pub fn run(conn: &mut Connection) -> Result<Vec<u32>> {
         .map(|m| m.version() as u32)
         .collect();
     if !applied.is_empty() {
-        tracing::info!("refinery 迁移完成，应用版本: {applied:?}（当前=17）");
+        tracing::info!(
+            "refinery 迁移完成，应用版本: {applied:?}（当前={}）",
+            LATEST_VERSION
+        );
     }
     Ok(applied)
 }
@@ -51,11 +54,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_db_reaches_v17() {
+    fn fresh_db_reaches_v18() {
         let conn = &mut Connection::open_in_memory().unwrap();
         crate::db::configure_conn(conn).unwrap();
         let applied = run(conn).unwrap();
-        assert_eq!(applied.len(), 17, "空库应一次应用 V1..V17");
-        assert_eq!(current_version(conn).unwrap(), 17);
+        assert_eq!(applied.len(), 19, "空库应一次应用 V1..V19");
+        assert_eq!(current_version(conn).unwrap(), 19);
     }
 }

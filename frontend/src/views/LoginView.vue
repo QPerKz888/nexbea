@@ -34,6 +34,7 @@ const hint = ref('')
 
 // —— 验证码 ——
 const showCaptcha = ref(false)
+const totpCode = ref('')
 const captchaId = ref('')
 const captchaUrl = ref('')
 const captchaText = ref('')
@@ -96,6 +97,7 @@ async function submit() {
       {
         username: username.value.trim(),
         password: password.value,
+        totp_code: totpCode.value.trim() || undefined,
         captcha_id: showCaptcha.value ? captchaId.value : undefined,
         captcha_text: showCaptcha.value ? captchaText.value : undefined,
       },
@@ -152,6 +154,9 @@ async function submit() {
           </el-form-item>
           <el-form-item :label="t('login.password')" prop="password">
             <el-input v-model="password" type="password" autocomplete="current-password" show-password :disabled="locked" size="large" />
+          </el-form-item>
+          <el-form-item :label="t('login.totp')">
+            <el-input v-model="totpCode" autocomplete="one-time-code" maxlength="10" :placeholder="t('login.totpPlaceholder')" :disabled="locked" size="large" />
           </el-form-item>
           <el-form-item v-if="showCaptcha" :label="t('login.captcha')">
             <div class="captcha-row">

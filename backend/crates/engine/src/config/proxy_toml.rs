@@ -286,6 +286,19 @@ pub struct AutoTuningSection {
     pub failover_no_notify_secs: Option<u64>,
     #[serde(default)]
     pub sticky_secs: Option<u64>,
+    /// §5.3 打分权重（规格 §1.4 示例 `score_weights = {...}`；缺省=出厂默认
+    /// {1.0, 50.0, 20.0}）。浮点仅限调度评分——费率算术恒整数 bps（§3.3）。
+    #[serde(default)]
+    pub score_weights: Option<AutoScoreWeightsSection>,
+}
+
+#[cfg(feature = "platform")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoScoreWeightsSection {
+    pub latency_ms: f64,
+    pub pool_fee_bps: f64,
+    pub accept_fail_pct: f64,
 }
 
 #[cfg(feature = "v2")]

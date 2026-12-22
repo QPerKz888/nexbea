@@ -123,8 +123,29 @@ async fn kill_primary_switches_to_backup_within_3s() {
     assert_eq!(a.stats.snap().authorizes, 1, "会话建立在上游 A（1:1）");
     assert_eq!(b.stats.snap().authorizes, 0, "B 未参与");
 
-    // 切换前发出 1 条份额、**不读回执**（它悬在 A 上 ⇒ 切换时必须拿到诚实回执）
+    // 切换前发出 1 条份额、**不读回执**（它悬在 A 上 ⇒ 切换时必须拿到诚实回执）。
+    // 同步点=「A 已实收该 nonce」（MockPool 先记录后吞帧）：仅写到矿工 socket 就
+    // kill 的话，高负载下代理可能还没从矿工侧读到该行 ⇒ 帧进入 UpLost 缓冲被
+    // 诚实重放到 B ⇒ B 真接受回 true 是**合法回执**，本用例「悬在 A」前提被破坏
+    // （门禁全量并行下实测 ≈10% 假阳性）。等待期间帧必已登记 forward_pending
+    // （worker 登记先于 dispatch_up），此后 kill ⇒ 诚实回执路径必覆盖它。
     let lost_id = m.submit(user, "before-kill").await;
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if a.submits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, n, _)| n == "before-kill")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sync_deadline,
+            "A 未在 3s 内实收 before-kill 份额（转发链路退化）"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // t0：kill 主池（墙钟+单调钟双口径）
     let t0 = Instant::now();

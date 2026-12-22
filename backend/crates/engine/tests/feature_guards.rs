@@ -66,6 +66,27 @@ fn test_no_feature_build_fails() {
     );
 }
 
+/// M4.7：default 已清空（cargo `--features` 只增不减，任何 default 都会被
+/// `--features v2` 这类命令行隐式混入）——不点名轨道的裸构建必须失败，
+/// 零抽水审计构建永不出自隐式默认。
+#[test]
+fn test_default_build_selects_no_track() {
+    let out = cargo_cmd()
+        .args(["check", "--message-format=short"])
+        .output()
+        .expect("启动 cargo check 失败");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "裸 cargo check（不点名轨道）必须失败：轨道须显式 v1/v2/platform 之一"
+    );
+    assert!(
+        stderr.contains("必须启用且仅启用"),
+        "compile_error 文案缺失，stderr 尾部: {}",
+        stderr.chars().rev().take(600).collect::<String>()
+    );
+}
+
 #[cfg(feature = "platform")]
 #[test]
 fn platform_build_implies_v2_module_presence() {

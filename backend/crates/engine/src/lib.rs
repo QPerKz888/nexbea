@@ -1,7 +1,8 @@
 //! Nexbea engine —— 单一核心 crate（lib），代理 + 面板 + 平台运营模式。
 //!
-//! 规格 §1.2 / §2：三种发行角色共用这一个编译单元，能力面由 cargo feature 决定：
-//! - `v1`（默认）：零抽水审计构建，`fee/ bridge/ platform/ auto/` 目录整体不进编译单元；
+//! 规格 §1.2 / §2：三种发行角色共用这一个编译单元，能力面由 cargo feature 决定
+//! （M4.7 起 default 清空，轨道必须显式点名，见 §2.1）：
+//! - `v1`：零抽水审计构建（`--no-default-features --features v1`），`fee/ bridge/ platform/ auto/` 目录整体不进编译单元；
 //! - `v2`：抽水（显式 fee 钱包）+ 开发费客户端 + bridge 角色；
 //! - `platform`：v2 全部 + 平台运营（费率托管下发 + 台账 + 自动通道服务端）。
 
@@ -14,16 +15,19 @@ compile_error!(
 #[cfg(all(feature = "v1", feature = "platform"))]
 compile_error!("v1 与 platform 互斥：platform 蕴含 v2，请用 --no-default-features --features platform 单独构建");
 
-// 必须恰好选中一个发行轨道（防止空 feature 组合产出无人审计的构建）。
+// 必须恰好选中一个发行轨道（M4.7 起 default 清空：防止空 feature 组合产出
+// 无人审计的构建；轨道一律显式点名，审计构建 = --no-default-features --features v1）。
 #[cfg(not(any(feature = "v1", feature = "v2", feature = "platform")))]
-compile_error!("必须启用且仅启用 v1 / v2 / platform 之一（默认 v1；--no-default-features --features v2|platform）");
+compile_error!("必须启用且仅启用 v1 / v2 / platform 之一（--features v1|v2|platform 显式点名轨道；零抽水审计构建 = --no-default-features --features v1）");
 
 // —————————————————————————————— 模块树（§1.2 / §2.2） ——————————————————————————————
 pub mod app;
 pub mod audit;
 pub mod config;
 pub mod db;
+pub mod http;
 pub mod models;
+pub mod notify;
 pub mod proxy;
 pub mod security;
 pub mod stats;

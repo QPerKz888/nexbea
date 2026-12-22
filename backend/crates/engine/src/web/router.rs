@@ -42,6 +42,12 @@ pub fn build(state: AppState) -> Router {
         // 面板 TLS（§8.2 保名；M4.8 前只读+如实 400，见 system.rs 注释）
         .route("/api/web/tls", get(system::web_tls_get))
         .route("/api/web/tls/{flag}", post(system::web_tls_set))
+        // 面板/矿机 wss 证书 CRUD（§8.2 cert 族，M4.8；审计 cert_change）
+        .route(
+            "/api/nexbea/cert",
+            get(system::cert_list).post(system::cert_upload),
+        )
+        .route("/api/nexbea/cert/{name}", delete(system::cert_delete))
         // 安全面（§8.3 security 组，M3.3：审计/导出/痕迹/参数/封禁——全构建注册，
         // 事件类型集合按构建变化；fee_*/auto_* 前缀事件仅对应构建产生）
         .route(
@@ -65,9 +71,39 @@ pub fn build(state: AppState) -> Router {
             "/api/nexbea/security/bans/{id}",
             delete(security::bans_delete),
         )
+        // 告警 webhook（§8.2 warning 族去向，M4.8）
+        .route(
+            "/api/nexbea/security/webhook",
+            get(security::webhook_get).post(security::webhook_set),
+        )
+        // TOTP 生命周期（§8.3 security 组；全构建=§7.2 #9「全部」列）
+        .route(
+            "/api/nexbea/security/totp/status",
+            get(security::totp_status),
+        )
+        .route(
+            "/api/nexbea/security/totp/setup",
+            post(security::totp_setup),
+        )
+        .route(
+            "/api/nexbea/security/totp/enable",
+            post(security::totp_enable),
+        )
+        .route(
+            "/api/nexbea/security/totp/disable",
+            post(security::totp_disable),
+        )
+        .route(
+            "/api/nexbea/security/totp/recovery",
+            get(security::totp_recovery),
+        )
         // 会话
         .route("/api/_/logout", post(auth::logout))
         .route("/api/_/changepassword", post(auth::changepassword))
+        // fee 认证面（v2+；v1 空路由=T2 负样本 404）+ 桥面（v2+）+ 平台运营面（platform）
+        .merge(fee_authed_routes())
+        .merge(bridge_authed_routes())
+        .merge(platform_authed_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -78,10 +114,35 @@ pub fn build(state: AppState) -> Router {
         .merge(authed)
         .merge(wallet_routes())
         .merge(fee_public_routes())
+        .merge(platform_public_routes())
         .fallback(embed::spa_fallback)
         .with_state(state)
         // §1.5 中间件顺序最外段（请求面 tracing；interaction_id 在 auth/audit 内逐请求生成）
         .layer(TraceLayer::new_for_http())
+}
+
+// ————— 平台面（§4.4/§4.5；仅 platform 构建注册——v1/v2 的 Router 对象图中
+// 不存在 `/v1/*`、`/api/nexbea/platform/*`、`/api/nexbea/auto/*`，T2 快照负样本）—————
+
+#[cfg(not(feature = "platform"))]
+fn platform_public_routes() -> Router<AppState> {
+    Router::new()
+}
+#[cfg(not(feature = "platform"))]
+fn platform_authed_routes() -> Router<AppState> {
+    Router::new()
+}
+
+#[cfg(feature = "platform")]
+fn platform_public_routes() -> Router<AppState> {
+    crate::platform::api::public_routes()
+}
+#[cfg(feature = "platform")]
+fn platform_authed_routes() -> Router<AppState> {
+    Router::new()
+        .merge(crate::platform::api::admin_routes())
+        // auto 通道面板面（§8.3 auto 组；同 authed 组=JWT+admin 同源）
+        .merge(crate::auto::api::admin_routes())
 }
 
 // ————— 钱包写面（§2.2 行为门；编译期分支）—————
@@ -108,6 +169,7 @@ fn wallet_routes() -> Router<AppState> {
 
 // ————— fee 公开自证 + 披露（§8.3：v1 路由不注册 ⇒ 404，T2 v1 负样本）—————
 
+/// 公开面（免 JWT）：`/fee/verify`——仅 v2+ 注册；v1 Router 对象图不存在此路径。
 #[cfg(not(feature = "v2"))]
 fn fee_public_routes() -> Router<AppState> {
     Router::new()
@@ -115,42 +177,34 @@ fn fee_public_routes() -> Router<AppState> {
 
 #[cfg(feature = "v2")]
 fn fee_public_routes() -> Router<AppState> {
+    Router::new().route("/fee/verify", get(crate::web::api::fee::verify))
+}
+
+/// 认证面：`/api/nexbea/fee/*`（§8.3 fee 组；v1 不注册 ⇒ 404，T2 负样本）。
+#[cfg(not(feature = "v2"))]
+fn fee_authed_routes() -> Router<AppState> {
     Router::new()
-        .route("/fee/verify", get(fee_verify_stub))
-        .route("/api/nexbea/fee/disclosure", get(fee_disclosure_stub))
 }
 
-/// `/fee/verify` M1 stub：路由形状 + 精确匹配语义面（§8.3：格式错误与未知目标
-/// 同构 404、无列表/无模糊——计数器实装与限流在 M4.1/T19）。
-#[cfg(feature = "v2")]
-async fn fee_verify_stub(
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    let missing = ["wallet", "worker", "port"]
-        .iter()
-        .any(|k| !q.contains_key(*k));
-    if missing {
-        return crate::web::error::ApiError::not_found().into_response();
-    }
-    axum::Json(serde_json::json!({
-        "wallet": q["wallet"], "worker": q["worker"], "port": q["port"],
-        "window_hours": 24,
-        "routed_user": 0, "routed_dev": 0, "accepted_user": 0, "accepted_dev": 0, "rejected": 0,
-        "user_fee_bps_active": null, "dev_state": "inactive"
-    }))
-    .into_response()
+/// 桥面（§5.6/§8.3 bridge 组；v1 不注册 ⇒ 404，T2 负样本）。
+#[cfg(not(feature = "v2"))]
+fn bridge_authed_routes() -> Router<AppState> {
+    Router::new()
 }
 
-/// 披露区块聚合 M1 stub（v2；真实聚合在 fee::disclosure，M4.1）。
 #[cfg(feature = "v2")]
-async fn fee_disclosure_stub(
-    axum::extract::State(st): axum::extract::State<AppState>,
-) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({
-        "build_feature": crate::BUILD_FEATURE,
-        "dev_fee_bps": crate::fee::accumulator::DEV_FEE_BPS,
-        "ports": [],
-        "instance": st.instance_id.to_string(),
-    }))
+fn bridge_authed_routes() -> Router<AppState> {
+    crate::web::api::bridge::bridge_routes()
+}
+
+#[cfg(feature = "v2")]
+fn fee_authed_routes() -> Router<AppState> {
+    use crate::web::api::fee;
+    Router::new()
+        .route("/api/nexbea/fee/disclosure", get(fee::disclosure))
+        .route("/api/nexbea/fee/config", get(fee::fee_config))
+        .route("/api/nexbea/fee/ledger", get(fee::fee_ledger))
+        .route("/api/nexbea/fee/repay", get(fee::repay_status))
+        .route("/api/nexbea/fee/repay/pause", post(fee::repay_pause))
+        .route("/api/nexbea/fee/repay/resume", post(fee::repay_resume))
 }

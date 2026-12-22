@@ -47,6 +47,17 @@ fn loopback_ip(i: usize) -> IpAddr {
     .into()
 }
 
+/// 同二进制重型测试串行闸：t3_matrix=1400 并发连接的自 DDoS，会把并跑的
+/// prop/t3_local 饿到矿机回执窗口/首连预算的假阳性（实测：预算修复后
+/// t3_matrix 30 连击 0 败，残余失败全为陪跑受害者）。串行化=每个重测试
+/// 独占全机资源；纯调度改动，**不改任何守恒断言**。
+static SERIAL_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial_gate() -> tokio::sync::MutexGuard<'static, ()> {
+    // tokio::sync::Mutex 无 poisoning：前置测试失败不级联。
+    SERIAL_GATE.lock().await
+}
+
 /// 读夹具 8 端口行（协议/限额等真实方言字段），断言 1688=protocol=3。
 fn fixture_ports() -> Vec<nexbea::config::legacy::LegacyServer> {
     let path = common::fixtures_dir().join("port-config.json");
@@ -62,6 +73,7 @@ fn fixture_ports() -> Vec<nexbea::config::legacy::LegacyServer> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
 async fn t3_matrix_v1_seven_ports_conservation() {
+    let _serial = serial_gate().await;
     let rows = fixture_ports();
     let app = ProxyTestApp::with_proxy(false, false).await; // 开关关=v1 默认
 
@@ -130,26 +142,68 @@ async fn t3_matrix_v1_seven_ports_conservation() {
             });
         }
     }
-    let mut per_port: std::collections::HashMap<String, (usize, usize, usize, usize)> =
-        Default::default();
+    // 聚合含取证字段：no_sub=subscribe 无成功回执的会话数、allpools=收到
+    // 「all pools unavailable」广播的会话数（守恒破缺时定位退出路径用）。
+    #[derive(Clone, Copy, Default, Debug)]
+    struct PortAgg {
+        submitted: usize,
+        acked: usize,
+        rejected: usize,
+        no_receipt: usize,
+        no_sub: usize,
+        allpools: usize,
+    }
+    let mut per_port: std::collections::HashMap<String, PortAgg> = Default::default();
     let mut n_done = 0;
     while let Some(res) = join.join_next().await {
         let (sid, wallet, r) = res.expect("miner task panic");
         let _ = &wallet; // username 集合断言以池侧实收为准（下方 ④）
-        let e = per_port.entry(sid).or_insert_with(|| (0, 0, 0, 0));
-        e.0 += r.submitted;
-        e.1 += r.acked;
-        e.2 += r.rejected;
-        e.3 += r.no_receipt;
+        let e = per_port.entry(sid).or_default();
+        e.submitted += r.submitted;
+        e.acked += r.acked;
+        e.rejected += r.rejected;
+        e.no_receipt += r.no_receipt;
+        e.no_sub += (!r.subscribed) as usize;
+        e.allpools += r.saw_all_pools_unavailable as usize;
         n_done += 1;
     }
     assert_eq!(n_done, 7 * MINERS_PER_PORT);
 
     for (idx, (sid, _addr, pool)) in handles.iter().enumerate() {
         let _ = idx;
+        let agg = *per_port.get(sid).expect("port results");
         let (submitted, acked, rejected, no_receipt) =
-            per_port.get(sid).copied().expect("port results");
+            (agg.submitted, agg.acked, agg.rejected, agg.no_receipt);
         let snap = pool.stats.snap();
+        // 失败取证（非断言）：任何等式将破时先 dump 守卫计数器与池/闸状态，
+        // 让 CI 日志自证「份额从哪条退出路径消失」。
+        let dump = |tag: &str| {
+            let g = app.app.state.stats.0.guards();
+            use std::sync::atomic::Ordering as O;
+            eprintln!(
+                "[forensics {tag}] {sid}: agg={agg:?} pool(acc={} rej={} auth={} live={} peak={}) \
+                 gate_live={:?} | guards: hs_dropped={} flood_ban={} softban={} conn_gate={} \
+                 accept_thr={} authz_bad={} up_conn_fail={} up_rej={} up_closed={}",
+                snap.accepted,
+                snap.rejected,
+                snap.authorizes,
+                snap.live_conns,
+                snap.peak_conns,
+                app.supervisor.live_gate_conns(sid),
+                g.handshake_dropped.load(O::Relaxed),
+                g.handshake_flood_ban.load(O::Relaxed),
+                g.softban.load(O::Relaxed),
+                g.conn_gate_denied.load(O::Relaxed),
+                g.accept_throttled.load(O::Relaxed),
+                g.authorize_invalid.load(O::Relaxed),
+                g.up_connect_fail.load(O::Relaxed),
+                g.up_rejected.load(O::Relaxed),
+                g.up_closed.load(O::Relaxed),
+            );
+        };
+        if (snap.accepted + snap.rejected) as usize != submitted || no_receipt != 0 {
+            dump("conservation-break");
+        }
         // ① 字面守恒等式（v1 默认开关关：全部份额透传到池）
         assert_eq!(
             (snap.accepted + snap.rejected) as usize,
@@ -194,6 +248,7 @@ async fn t3_matrix_v1_seven_ports_conservation() {
 async fn t3_local_intercept_fail_i_s_visible() {
     // 开关开（本地拦截=可选强化，蓝本 §6.3「可配置+明示」）：无效份额不透传，
     // 本地标准 reject + 计数；矿工侧都有回执；扩展守恒等式成立。
+    let _serial = serial_gate().await;
     let _rows = fixture_ports();
     let app = ProxyTestApp::with_proxy(true, false).await; // reject on
     let pool = MockPool::start(PoolPolicy {
@@ -274,6 +329,7 @@ async fn t3_local_intercept_fail_i_s_visible() {
 #[tokio::test(flavor = "multi_thread")]
 async fn t3_protocol3_not_started() {
     // §6.2-V5 运行期裁决：夹具加载后 1688 端口不启动 + error 文案 + 审计恰一条。
+    let _serial = serial_gate().await;
     let app = ProxyTestApp::with_proxy(false, false).await;
     let rows = fixture_ports();
     let tunnel = rows.iter().find(|r| r.protocol == 3).unwrap();
@@ -370,6 +426,7 @@ proptest! {
         let _ = ();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async move {
+            let _serial = serial_gate().await; // 每 case 互斥于其他重测试（同上闸说明）
             let app = ProxyTestApp::with_proxy(false, false).await;
             let mut pol = PoolPolicy::default();
             pol.reject_nonces.push("00000000".into());
@@ -381,7 +438,7 @@ proptest! {
             for mi in 0..miners {
                 let a = addr.to_string();
                 join.spawn(async move {
-                    let mut total = (0usize, 0usize, 0usize);
+                    let mut total = (0usize, 0usize, 0usize, 0usize, 0usize);
                     for sess in 0..=relogin {
                         let mut m = MockMiner::new(a.clone(), format!("0xP{mi}"), "p");
                         m.bind_ip = Some(loopback_ip(9000 + mi * 4 + sess));
@@ -395,20 +452,27 @@ proptest! {
                         total.0 += r.submitted;
                         total.1 += r.acked + r.rejected;
                         total.2 += r.no_receipt;
+                        total.3 += r.saw_all_pools_unavailable as usize;
+                        total.4 += (!r.subscribed) as usize;
                     }
                     total
                 });
             }
-            let (mut sub, mut receipts, mut swallowed) = (0usize, 0usize, 0usize);
+            let (mut sub, mut receipts, mut swallowed, mut allpools, mut no_sub) =
+                (0usize, 0usize, 0usize, 0usize, 0usize);
             while let Some(r) = join.join_next().await {
-                let (s, rc, nr) = r.unwrap();
+                let (s, rc, nr, ap, ns) = r.unwrap();
                 sub += s;
                 receipts += rc;
                 swallowed += nr;
+                allpools += ap;
+                no_sub += ns;
             }
             let snap = pool.stats.snap();
             prop_assert_eq!(receipts + swallowed, sub, "每条 submit 恰好一条回执");
-            prop_assert_eq!(swallowed, 0, "零吞帧");
+            prop_assert_eq!(swallowed, 0,
+                "零吞帧（取证 allpools={} no_sub={} pool_acc={} pool_rej={}）",
+                allpools, no_sub, snap.accepted, snap.rejected);
             prop_assert_eq!((snap.accepted + snap.rejected) as usize, sub,
                 "pool.accepted + pool.rejected == miner.submitted");
             Ok(())

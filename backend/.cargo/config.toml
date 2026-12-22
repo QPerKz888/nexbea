@@ -1,2 +1,10 @@
 [alias]
 xtask = "run --package xtask --"
+
+# M4.6 repro 强化（2026-12-23）：MSVC 链接器 /Brepro=可复现模式（镜像
+# TimeDateStamp=内容哈希、PDB GUID=确定性派生），否则 debug=1 的 exe 每次
+# 链接随机化 24 字节（PE 时间戳+CodeView GUID），复现构建必假阴性。
+# 写 dash 形态而非 /Brepro：Git-Bash/MSYS 会把以 / 开头的 env/arg 值改写成
+# Windows 路径（实测 LNK1181 指向 C:/Program Files/Git/Brepro.obj）。
+[target.'cfg(windows)']
+rustflags = ["-Clink-arg=-Brepro"]

@@ -33,14 +33,26 @@ export const API = {
   securityAudit: '/api/nexbea/security/audit',
   securityAuditExport: '/api/nexbea/security/audit/export.csv',
   securityLoginAttempts: '/api/nexbea/security/login-attempts',
+  securityTotpStatus: '/api/nexbea/security/totp/status',
+  securityTotpSetup: '/api/nexbea/security/totp/setup',
+  securityTotpEnable: '/api/nexbea/security/totp/enable',
+  securityTotpDisable: '/api/nexbea/security/totp/disable',
+  securityTotpRecovery: '/api/nexbea/security/totp/recovery',
+  securityWebhook: '/api/nexbea/security/webhook',
+  certs: '/api/nexbea/cert',
+  certByName: (name: string) => `/api/nexbea/cert/${encodeURIComponent(name)}`,
   securityBans: '/api/nexbea/security/bans',
   securityBan: (id: number) => `/api/nexbea/security/bans/${id}`,
   // —— 面板 TLS（§8.2 保名；M4.8 前只读）——
   webTls: '/api/web/tls',
+  webTlsSet: (flag: 0 | 1) => `/api/web/tls/${flag}`,
   // —— fee（§8.3 fee 组；dev_fee_active 旗标为 true 才调用）——
   feeDisclosure: '/api/nexbea/fee/disclosure',
   // 矿工自证公开端点（D13-E2）：面板只生成可复制 URL，不由前端 fetch
   feeVerify: '/fee/verify',
+  // —— 桥（§5.6/§8.3 bridge 组；mode=bridge 旗标才调用；实装=M4.5）——
+  bridgeStatus: '/api/nexbea/bridge/status',
+  bridgeMap: '/api/nexbea/bridge/map',
   // —— auto（§8.3 auto 组；platform 旗标才调用；实装=M4.4）——
   autoRoutes: '/api/nexbea/auto/routes',
   autoStatus: '/api/nexbea/auto/status',

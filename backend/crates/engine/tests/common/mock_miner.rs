@@ -121,6 +121,15 @@ pub struct MinerResult {
     pub saw_all_pools_unavailable: bool,
     /// 收到的 mining.notify 数（job 连续性观察）。
     pub notifies: usize,
+    /// 收到的 mining.set_extranonce 数（T16-⑦：fee 域 extranonce 必须被代理
+    /// 吞帧 ⇒ 矿机侧此计数恒 0）。
+    pub set_extranonces: usize,
+    /// 收到的 mining.set_difficulty 数（T16：矿工只见自己域的推送——
+    /// fee 域帧被吞 ⇒ 计数=矿工 authorize 触发的推送数）。
+    pub set_difficulties: usize,
+    /// 收到的 set_difficulty **数值**序列（T16：证明 fee 域难度值从未出现在
+    /// 矿工面前——仅计数无法区分「谁的 32」）。
+    pub diff_values: Vec<f64>,
     /// 本地拒收回执（error[2] ∈ {h-not-zero, low difficulty share}）。
     pub local_rejected: usize,
 }
@@ -147,6 +156,16 @@ impl MockMiner {
 
     pub fn username(&self) -> String {
         format!("{}.{}", self.wallet, self.device)
+    }
+
+    /// builder 便捷面（M4 fee 测试高频形态；语义=字段赋值）。
+    pub fn with_shares(mut self, v: Vec<Share>) -> Self {
+        self.shares = v;
+        self
+    }
+    pub fn with_gap(mut self, d: Duration) -> Self {
+        self.share_gap = d;
+        self
     }
 
     async fn connect(&self) -> std::io::Result<MinerConn> {
@@ -256,7 +275,17 @@ impl MockMiner {
                     if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
                         match method {
                             "mining.notify" => out.notifies += 1,
-                            "mining.set_difficulty" => {}
+                            "mining.set_extranonce" => out.set_extranonces += 1,
+                            "mining.set_difficulty" => {
+                                out.set_difficulties += 1;
+                                if let Some(d) = v
+                                    .get("params")
+                                    .and_then(|p| p.get(0))
+                                    .and_then(|d| d.as_f64())
+                                {
+                                    out.diff_values.push(d);
+                                }
+                            }
                             "mining.subscribe" | "mining.authorize" | "mining.submit" => {}
                             _ => {}
                         }

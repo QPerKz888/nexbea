@@ -90,7 +90,6 @@ pub struct LoginReq {
     #[serde(default)]
     pub captcha_text: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)] // M4 接入 TOTP 验证（当前所有用户 totp_enabled=0，路径等价跳过）
     pub totp_code: Option<String>,
 }
 
@@ -344,6 +343,24 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
                 .await
                 .map_err(ApiError::internal)?;
 
+            // 验证码升级提示（参数表 #7/#8）：账号侧连败**恰好跨过**阈值当刻
+            // 发一次（后续失败 failed_count>阈值不再重复）——§7.6 事件全集
+            // 的 captcha_required 产线路径（面板爆破痕迹页消费）。
+            if user_state.failed_count == CAPTCHA_STREAK_THRESHOLD {
+                let mut ce = AuditEvent::new(
+                    now,
+                    interaction_id.clone(),
+                    EventType::CaptchaRequired,
+                    ResultKind::Deferred,
+                );
+                ce.actor_id = Some(u.id.clone());
+                ce.actor_name = Some(u.username.clone());
+                ce.source_ip = Some(ip.clone());
+                ce.user_agent = ua.clone();
+                ce.reason = Some("account_streak_threshold".into());
+                st.audit.emit(ce);
+            }
+
             if let Some(entered) = &t.entered_lock {
                 let mut e = AuditEvent::new(
                     now,
@@ -403,7 +420,163 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
 
     // —— 成功路径 ——
     let u = user.clone().expect("cred_ok ⇒ 用户存在");
-    // TOTP：M1 所有用户 totp_enabled=0；M4 在此接 totp::verify（参数表 #9/#10）。
+
+    // —— TOTP 二次因子（§7.2 参数表 #9/#10；totp_enabled=0 ⇒ 整段跳过=
+    // M1–M3 登录路径字节等价）。失败的面防御动作与密码失败**同构**
+    // （IP 位/全局滑窗/burst/同构 401），仅痕迹表 outcome=totp_fail 分账。——
+    let mut used_recovery = false;
+    let tr = st
+        .db
+        .send({
+            let uid = u.id.clone();
+            move |conn| qusers::totp_row(conn, &uid)
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    if tr.as_ref().is_some_and(|t| t.enabled == 1) {
+        let t = tr.clone().unwrap();
+        let input = body
+            .totp_code
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        // ① 恢复码（SHA-256 表、单次消费）
+        if !input.is_empty() {
+            if let Some(newset) =
+                crate::security::totp::take_recovery_code(t.recovery.as_deref(), &input)
+            {
+                let uid = u.id.clone();
+                let keep = newset.unwrap_or_default();
+                st.db
+                    .send(move |conn| qusers::set_recovery_codes(conn, &uid, &keep))
+                    .await
+                    .map_err(ApiError::internal)?;
+                used_recovery = true;
+            }
+        }
+        // ② 动态码（±1 窗；时间源=注入 Clock ⇒ 测试可用虚拟时钟钉死窗口）
+        if !used_recovery {
+            let ok = match (&st.totp_vault, t.secret_enc.as_deref()) {
+                (Some(v), Some(enc)) => v
+                    .decrypt_secret(enc)
+                    .map(|s| v.verify(&s, &input, (now.max(0) / 1000) as u64))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if ok && !input.is_empty() {
+                if t.failed_streak != 0 {
+                    let uid = u.id.clone();
+                    st.db
+                        .send(move |conn| qusers::set_totp_streak(conn, &uid, 0))
+                        .await
+                        .map_err(ApiError::internal)?;
+                }
+            } else {
+                let ns = t.failed_streak + 1;
+                let uid = u.id.clone();
+                st.db
+                    .send(move |conn| qusers::set_totp_streak(conn, &uid, ns))
+                    .await
+                    .map_err(ApiError::internal)?;
+                bump_ip_streak(&st, &ip, now).await?;
+                qlogin_row(
+                    &st,
+                    &interaction_id,
+                    &u.username,
+                    &ip,
+                    qlogin::Outcome::TotpFail,
+                    captcha_required,
+                    ua.clone(),
+                )
+                .await?;
+                note_failure_global(&st, now).await?;
+                apply_login_burst(&st, &interaction_id, &ip, now).await?;
+                let mut e = AuditEvent::new(
+                    now,
+                    interaction_id.clone(),
+                    EventType::TotpFail,
+                    ResultKind::Fail,
+                );
+                e.actor_id = Some(u.id.clone());
+                e.actor_name = Some(u.username.clone());
+                e.source_ip = Some(ip.clone());
+                e.user_agent = ua.clone();
+                e.reason = Some(if input.is_empty() {
+                    "totp_missing".into()
+                } else {
+                    "totp_fail".into()
+                });
+                e.http_status = Some(if ns >= crate::security::totp::TOTP_FAIL_STREAK_LIMIT {
+                    423
+                } else {
+                    401
+                });
+                st.audit.emit(e);
+                // 参数表 #10：连错 3 ⇒ 计 1 次密码失败 + 锁 10min（密码态
+                // 机同步推一格；已有更长自动锁取更长窗——永不缩短锁定）。
+                if ns >= crate::security::totp::TOTP_FAIL_STREAK_LIMIT {
+                    let uid = u.id.clone();
+                    st.db
+                        .send(move |conn| qusers::set_totp_streak(conn, &uid, 0))
+                        .await
+                        .map_err(ApiError::internal)?;
+                    let p = LockoutParams::default();
+                    let t2 = lockout::on_failure(&user_state, now, &p);
+                    let mut ls = t2.state.clone();
+                    ls.locked_until_ms = Some(
+                        (now + crate::security::totp::TOTP_FAIL_LOCK_MS)
+                            .max(ls.locked_until_ms.unwrap_or(0)),
+                    );
+                    if ls.locked_until_ms.is_some() && !lockout::is_locked(&t2.state, now) {
+                        ls.lock_generation += 1;
+                    }
+                    let ws = qusers::LockStateWrite {
+                        failed_count: ls.failed_count,
+                        window_started_at_ms: ls.window_started_at_ms,
+                        lock_generation: ls.lock_generation,
+                        locked_until_ms: ls.locked_until_ms,
+                    };
+                    let uid = u.id.clone();
+                    st.db
+                        .send(move |conn| qusers::write_lock_state(conn, &uid, &ws))
+                        .await
+                        .map_err(ApiError::internal)?;
+                    let mut le = AuditEvent::new(
+                        now,
+                        interaction_id.clone(),
+                        EventType::LockoutCreated,
+                        ResultKind::Fail,
+                    );
+                    le.actor_id = Some(u.id.clone());
+                    le.actor_name = Some(u.username.clone());
+                    le.source_ip = Some(ip.clone());
+                    le.user_agent = ua.clone();
+                    le.diff_after = Some(
+                        serde_json::json!({
+                            "generation": ls.lock_generation,
+                            "until": ls.locked_until_ms,
+                            "via": "totp_streak"
+                        })
+                        .to_string(),
+                    );
+                    le.http_status = Some(423);
+                    st.audit.emit(le);
+                    emit_login_fail(&st, &interaction_id, &ip, &ua, "totp_fail", 423, Some(&u))
+                        .await;
+                    let secs =
+                        ((ls.locked_until_ms.unwrap_or(now + 600_000) - now) / 1000).max(1) as u64;
+                    return Err(ApiError::with_retry(
+                        StatusCode::LOCKED,
+                        "account locked",
+                        secs,
+                    ));
+                }
+                emit_login_fail(&st, &interaction_id, &ip, &ua, "totp_fail", 401, Some(&u)).await;
+                return Ok(invalid_credentials_response());
+            }
+        }
+    }
+
     let token = st
         .jwt
         .issue(&u.id, &u.username, &u.role, u.token_epoch, now)
@@ -429,7 +602,11 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
         &interaction_id,
         &u.username,
         &ip,
-        qlogin::Outcome::Success,
+        if used_recovery {
+            qlogin::Outcome::RecoveryUsed
+        } else {
+            qlogin::Outcome::Success
+        },
         captcha_required,
         ua.clone(),
     )
@@ -445,6 +622,9 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
     e.actor_name = Some(u.username.clone());
     e.source_ip = Some(ip.clone());
     e.user_agent = ua.clone();
+    if used_recovery {
+        e.reason = Some("recovery_used".into());
+    }
     e.http_status = Some(200);
     st.audit.emit(e);
 

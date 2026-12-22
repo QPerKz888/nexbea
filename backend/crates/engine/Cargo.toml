@@ -7,15 +7,35 @@ license.workspace = true
 publish.workspace = true
 
 # 规格 §2.1 feature 矩阵：
-#   v1（默认）= 零抽水审计构建：fee/auto/bridge/platform 代码不进编译单元
-#   v2        = 抽水(显式 fee 钱包) + 开发费客户端 + bridge 角色
-#   platform  = v2 全部 + 平台运营（费率托管下发 + 台账 + 自动通道服务端）
+#   v1       = 零抽水审计构建：fee/auto/bridge/platform 代码不进编译单元
+#   v2       = 抽水(显式 fee 钱包) + 开发费客户端 + bridge 角色
+#   platform = v2 全部 + 平台运营（费率托管下发 + 台账 + 自动通道服务端）
 # 互斥守卫 v1×v2 在 src/lib.rs 以 compile_error! 强制（§2.1）。
+# M4.7 修订（default 清空）：cargo 的 --features 只增不减，命令行无法摘除
+# default feature——default=["v1"] 时 `cargo test --features v2` 必然混入 v1
+# 并命中互斥守卫（「薛定谔的 v1」，§2.1 禁止的正是这种混合）。轨道选择改为
+# 全部显式点名：任何构建必须 --features v1|v2|platform 之一，未点名轨道由
+# lib.rs compile_error! 拒绝（防「空组合产出无人审计的构建」）。零抽水审计
+# 构建固定 `--no-default-features --features v1`（xtask check/audit-v1/repro
+# 已同步为显式轨道）。
 [features]
-default = ["v1"]
+default = []
 v1 = []
-v2 = []
-platform = ["v2"]
+# v2 拉入的依赖全部 optional：v1 编译单元零新增 crate 边（§2.2 代码级隔离同源）。
+v2 = [
+    "dep:ed25519-dalek",
+    "dep:tokio-tungstenite",
+    "dep:windows-sys",
+    "dep:arc-swap",
+    "dep:futures-util",
+]
+platform = [
+    "v2",
+    "dep:bs58",
+    "dep:tiny-keccak",
+    "dep:bech32",
+    "axum/ws",
+]
 
 [lib]
 name = "nexbea"
@@ -30,6 +50,24 @@ tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
+
+# —— M4（全构建）：TOTP 认证栈（§8.3 全 feature）+ 面板 TLS 服务器（M4.8，§7.2）——
+totp-rs = { workspace = true }
+sha2 = { workspace = true }
+aes-gcm = { workspace = true }
+axum-server = { workspace = true }
+
+# —— M4（v2+，optional：v1 依赖图零 HTTP 客户端/零 wss 结构保证）——
+ed25519-dalek = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+windows-sys = { workspace = true, optional = true }
+
+# —— M4（platform only，optional）——
+bs58 = { workspace = true, optional = true }
+tiny-keccak = { workspace = true, optional = true }
+bech32 = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
 
 rusqlite = { workspace = true }
 refinery = { workspace = true }

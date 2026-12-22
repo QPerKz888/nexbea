@@ -34,6 +34,27 @@ pub struct PoolPolicy {
     /// authorize 成功后是否立刻推 set_difficulty。
     pub push_difficulty_on_auth: bool,
     pub difficulty: f64,
+    // ———————— M4 fee 面（T5/T6/T16/T19） ————————
+    /// 这些 username **前缀**的 submit 定向拒（params[0] 口径 ⇒ 只拒被路由的
+    /// fee 份额、矿工本人份额照常——T6/T19「routed_rejected+如实回执」用例）。
+    pub reject_submit_users: Vec<String>,
+    /// fee 账号识别后缀（如 ".nb"；username 以它结尾 ⇒ fee 域会话）。
+    pub fee_suffix: String,
+    /// fee 账号 authorize 后推送的难度（None=沿用 difficulty）。
+    /// Some(>difficulty) ⇒ 复现「d_fee>d_miner 暂停」（T16-②③）。
+    pub fee_difficulty: Option<f64>,
+    /// fee 账号 authorize 后**额外**推 mining.set_extranonce（T16-⑦：
+    /// 代理必须吞帧+暂停，矿工侧不得见到这条 extranonce）。
+    pub push_fee_extranonce: bool,
+    /// 所有 authorize（含 fee 域）都**不回 ack**（T16 边界：fee 通道悬挂时
+    /// 矿工路径零阻塞——矿工 ack 先回，fee ack 永不回）。
+    pub hang_fee_authorize: bool,
+    /// 本连接累计收到 N 条 submit 后，推一条 `mining.set_difficulty(x)`
+    /// （窗口外 ⇒ 矿工域 retarget；T16-③「暂停自动恢复」驱动源）。
+    pub retarget_after_submits: Option<(usize, f64)>,
+    /// true ⇒ `reject_users` 只作用于 authorize，**不再**顺带拒绝该用户 submit
+    /// （M2 遗留语义的显式关闭；fee 测试「拒 authorize 但不影响 submit 面」用）。
+    pub reject_users_auth_only: bool,
 }
 
 impl Default for PoolPolicy {
@@ -44,6 +65,13 @@ impl Default for PoolPolicy {
             swallow_submits: false,
             push_difficulty_on_auth: true,
             difficulty: 16.0,
+            reject_submit_users: Vec::new(),
+            fee_suffix: String::new(),
+            fee_difficulty: None,
+            push_fee_extranonce: false,
+            hang_fee_authorize: false,
+            retarget_after_submits: None,
+            reject_users_auth_only: false,
         }
     }
 }
@@ -222,6 +250,8 @@ async fn serve_conn(
 ) {
     let mut line: Vec<u8> = Vec::new();
     let mut cur_user = String::new();
+    let mut conn_submits: usize = 0;
+    let mut retarget_done = false;
     loop {
         let frame = tokio::select! {
             _ = kill.recv() => return,
@@ -283,18 +313,39 @@ async fn serve_conn(
                     }
                     continue;
                 }
+                // fee 域会话（username 尾缀命中 fee_suffix）
+                let is_fee = !pol.fee_suffix.is_empty() && user.ends_with(&pol.fee_suffix);
+                if is_fee && pol.hang_fee_authorize {
+                    continue; // 不回 ack（T16：矿工 ack 已先回，会话照常 Working）
+                }
                 let resp =
                     serde_json::json!({"id": id, "result": true, "error": serde_json::Value::Null});
                 if write_line(&mut conn, &resp).await.is_err() {
                     return;
                 }
                 if pol.push_difficulty_on_auth {
-                    let sd = serde_json::json!({"id": serde_json::Value::Null, "method": "mining.set_difficulty", "params": [pol.difficulty]});
+                    let d = if is_fee {
+                        pol.fee_difficulty.unwrap_or(pol.difficulty)
+                    } else {
+                        pol.difficulty
+                    };
+                    // fee 侧 extranonce（T16-⑦：fee ack 后**首帧**=set_extranonce
+                    // ⇒ 归因窗内、代理必须吞帧+暂停；不补 sd/notify，暂停在整个
+                    // 测试窗口内持续可观察——恢复语义由 unit 测试钉）
+                    if is_fee && pol.push_fee_extranonce {
+                        let x = serde_json::json!({"id": serde_json::Value::Null, "method": "mining.set_extranonce",
+                            "params": ["cafe0000", 4]});
+                        if write_line(&mut conn, &x).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let sd = serde_json::json!({"id": serde_json::Value::Null, "method": "mining.set_difficulty", "params": [d]});
                     if write_line(&mut conn, &sd).await.is_err() {
                         return;
                     }
                     let notify = serde_json::json!({"id": serde_json::Value::Null, "method": "mining.notify",
-                        "params": ["job1", "prevhash", "coinbase1", "coinbase2", [], pol.difficulty, 1u64<<60, 0u32, false]});
+                        "params": ["job1", "prevhash", "coinbase1", "coinbase2", [], d, 1u64<<60, 0u32, false]});
                     if write_line(&mut conn, &notify).await.is_err() {
                         return;
                     }
@@ -318,15 +369,35 @@ async fn serve_conn(
                     nonce.clone(),
                     String::from_utf8_lossy(&frame).to_string(),
                 ));
+                conn_submits += 1;
+                // 窗口外矿工域 retarget（T16-③ 恢复驱动）：ack 之后再推
+                if !retarget_done
+                    && pol
+                        .retarget_after_submits
+                        .is_some_and(|(n, _)| conn_submits >= n)
+                {
+                    let d = pol.retarget_after_submits.map(|(_, d)| d).unwrap();
+                    let sd = serde_json::json!({"id": serde_json::Value::Null,
+                        "method": "mining.set_difficulty", "params": [d]});
+                    if write_line(&mut conn, &sd).await.is_err() {
+                        return;
+                    }
+                    retarget_done = true;
+                }
                 if pol.swallow_submits {
                     continue;
                 }
                 let reject = pol.reject_nonces.iter().any(|n| n == &nonce)
-                    || cur_user
-                        .split('.')
-                        .next()
-                        .map(|w| pol.reject_users.iter().any(|r| w == r.as_str()))
-                        .unwrap_or(false);
+                    || pol
+                        .reject_submit_users
+                        .iter()
+                        .any(|r| user.starts_with(r.as_str()))
+                    || (!pol.reject_users_auth_only
+                        && cur_user
+                            .split('.')
+                            .next()
+                            .map(|w| pol.reject_users.iter().any(|r| w == r.as_str()))
+                            .unwrap_or(false));
                 let resp = if reject {
                     stats.rejected.fetch_add(1, Ordering::Relaxed);
                     serde_json::json!({"id": id, "result": serde_json::Value::Null,

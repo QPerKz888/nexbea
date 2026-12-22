@@ -45,9 +45,34 @@ pub struct AppState {
     pub proxy: Option<Arc<crate::proxy::server::ProxySupervisor>>,
     /// 运行模式（§2.4 判定结果："engine"|"platform"|"bridge"；/api/nexbea/info 输出）。
     pub run_mode: &'static str,
-    /// 面板 TLS 配置位（proxy.toml/ENABLE_WEB_TLS 合并值；M4.8 前监听器未实装，
-    /// GET /api/web/tls 如实输出 enabled+active=false）。
+    /// 面板 TLS 有效配置位（panel_settings DB 覆盖 ?? proxy.toml/ENABLE_WEB_TLS
+    /// 合并值；= GET /api/web/tls 的 `enabled` 源）。
     pub panel_tls_enabled: bool,
+    /// 本进程是否真的正以 TLS 服务（enabled **且** certs 表证书可用）。
+    /// 与 `panel_tls_enabled` 分列=如实区分「配置开」与「正在 TLS」——
+    /// 开关/证书改动重启生效，`active` 不谎报。
+    pub panel_tls_active: bool,
+    /// v2 fee 装配句柄（§3；披露/自证/补缴/暂停端点 + 代理平面共享）。
+    /// v1 编译单元无本字段（fee 路由面在路由表上不存在=T2 负样本）。
+    #[cfg(feature = "v2")]
+    pub fee: Option<Arc<crate::fee::FeeAccess>>,
+    /// platform 运行态句柄（§4；`/api/nexbea/platform/*` + 公开 `/v1/*` +
+    /// auto 通道共享）。仅 platform 构建存在。
+    #[cfg(feature = "platform")]
+    pub platform: Option<Arc<crate::platform::PlatformRuntime>>,
+    /// auto 通道运行态（§5；`/api/nexbea/auto/*` + 监听器生命周期 + 币种表。
+    /// mode=platform 时装配；engine/bridge 模式=None）。仅 platform 构建存在。
+    #[cfg(feature = "platform")]
+    pub auto: Option<Arc<crate::auto::AutoRuntime>>,
+    /// 桥运行态（§5.6；`/api/nexbea/bridge/*`。mode=bridge 时装配；
+    /// engine/platform 模式=None→路由 404）。仅 v2+ 构建存在。
+    #[cfg(feature = "v2")]
+    pub bridge: Option<Arc<crate::bridge::BridgeRuntime>>,
+    /// TOTP 保管箱（§7.2 #9：master_key=AES-256-GCM 根密钥，proxy.toml
+    /// `[secrets]` 首启生成）。None=该实例无 master_key（老配置只读校验态）
+    /// ⇒ TOTP 生命周期端点 503 如实报「未配置」，登录路径不受影响
+    /// （无已启用用户可解密=不存在二次因子会话）。
+    pub totp_vault: Option<Arc<crate::security::totp::TotpVault>>,
 }
 
 impl AppState {

@@ -487,3 +487,334 @@ mod tests {
         assert_eq!(vals.len(), 3); // cursor + event + before（limit 由调用方追加）
     }
 }
+
+// ——————————————————————————————— 告警 webhook（§8.2 warning 族去向，M4.8）———————————————————————————————
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WebhookBody {
+    #[serde(default)]
+    pub url: String,
+}
+
+fn webhook_validate(raw: &str) -> Result<(), String> {
+    let u = raw.trim();
+    if u.is_empty() {
+        return Ok(()); // 空=关闭告警（默认态）
+    }
+    if u.len() > 512 || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("url 过长/含空白或控制字符".into());
+    }
+    let rest = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+        .ok_or("仅支持 http(s)://")?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || !host.contains(':') && !host.contains('.') && host != "localhost" {
+        return Err("host 非法".into());
+    }
+    Ok(())
+}
+
+/// `GET /api/nexbea/security/webhook`：当前告警目标（脱敏：path/query 隐藏，
+/// ServerChan 型 URL 的 token 在 path ⇒ 完整值不出面板）。
+pub async fn webhook_get(
+    State(st): State<AppState>,
+    axum::Extension(_u): axum::Extension<AuthedUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let url = st
+        .db
+        .send(|conn| crate::db::query::settings::get(conn, "webhook_url"))
+        .await
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let shown = if url.is_empty() {
+        String::new()
+    } else {
+        match url.split_once("://") {
+            Some((sch, rest)) => {
+                let host = rest.split('/').next().unwrap_or("");
+                let has_path = rest.len() > host.len();
+                format!("{sch}://{host}{}", if has_path { "/···" } else { "" })
+            }
+            None => "···".into(),
+        }
+    };
+    Ok(Json(
+        json!({ "enabled": !url.is_empty(), "url_masked": shown }),
+    ))
+}
+
+/// `POST /api/nexbea/security/webhook {url}`：设置/清空告警目标（持久化
+/// panel_settings，零重启生效；审计 config_refresh 只落脱敏 host，URL 内
+/// token 永不进审计）。
+pub async fn webhook_set(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+    JsonBody(b): JsonBody<WebhookBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let url = b.url.trim().to_string();
+    if let Err(e) = webhook_validate(&url) {
+        return Err(ApiError::bad(e));
+    }
+    let now = st.now_ms();
+    let url2 = url.clone();
+    st.db
+        .send(move |conn| crate::db::query::settings::put(conn, "webhook_url", &url2, now))
+        .await
+        .map_err(ApiError::internal)?;
+    let mut e = AuditEvent::new(
+        now,
+        uuid::Uuid::now_v7().to_string(),
+        EventType::ConfigRefresh,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(u.uid.clone());
+    e.actor_name = Some(u.username.clone());
+    e.target_type = Some("webhook".into());
+    let masked = url
+        .split_once("://")
+        .map(|(_, r)| r.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    e.diff_after = Some(json!({"set": !url.is_empty(), "host": masked}).to_string());
+    e.severity = crate::audit::Severity::Medium;
+    st.audit.emit(e);
+    Ok(Json(json!({ "ok": true, "enabled": !url.is_empty() })))
+}
+
+// ——————————————————————————————— TOTP 生命周期（§7.2 #9/#10；§8.3 security 组）———————————————————————————————
+
+/// master_key 缺位=如实 503（不静默造兜底密钥；登录路径不受影响——
+/// 无 master_key 则从未可能启用成功过 TOTP，密文不可解=无二次因子会话）。
+fn vault_of(st: &AppState) -> ApiResult<std::sync::Arc<crate::security::totp::TotpVault>> {
+    st.totp_vault.clone().ok_or_else(|| {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "master_key 未配置：TOTP 生命周期不可用",
+        )
+    })
+}
+
+fn now_secs(st: &AppState) -> u64 {
+    (st.now_ms().max(0) / 1000) as u64
+}
+
+/// `GET /api/nexbea/security/totp/status`：TOTP 启用态（安全 Tab 显隐源；
+/// 零敏感数据——密文/明文都不出库面）。
+pub async fn totp_status(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row = st
+        .db
+        .send({
+            let uid = u.uid.clone();
+            move |conn| crate::db::query::users::totp_row(conn, &uid)
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "enabled": row.enabled == 1,
+        "pending": row.enabled != 1 && row.secret_enc.is_some(),
+    })))
+}
+/// `POST /api/nexbea/security/totp/setup`：生成 20B secret（AES-GCM 入库、
+/// 待启用态）；**明文只在本响应一屏**（base32 + otpauth URL）。
+pub async fn totp_setup(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let v = vault_of(&st)?;
+    let row = st
+        .db
+        .send({
+            let uid = u.uid.clone();
+            move |conn| crate::db::query::users::totp_row(conn, &uid)
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    if row.enabled == 1 {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "TOTP 已启用；重跑 setup 需先 disable",
+        ));
+    }
+    let secret = v.gen_secret();
+    let enc = v.encrypt_secret(&secret);
+    let url = v
+        .otpauth_url(&secret, &u.username)
+        .map_err(ApiError::internal)?;
+    let b32 = crate::security::totp::TotpVault::secret_base32(&secret);
+    let uid = u.uid.clone();
+    st.db
+        .send(move |conn| crate::db::query::users::set_totp_pending(conn, &uid, &enc))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "secret_base32": b32,
+        "otpauth_url": url,
+        "note": "secret 仅本次展示；用认证器算出当前 6 位码后 POST /totp/enable 生效",
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TotpEnableBody {
+    #[serde(default)]
+    pub code: String,
+}
+
+/// `POST .../totp/enable {code}`：校验待启用 secret 的当前码 ⇒ 启用 + 铸造
+/// 10 个恢复码（SHA-256 入库）。审计 totp_enable。
+pub async fn totp_enable(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+    JsonBody(b): JsonBody<TotpEnableBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let v = vault_of(&st)?;
+    let row = st
+        .db
+        .send({
+            let uid = u.uid.clone();
+            move |conn| crate::db::query::users::totp_row(conn, &uid)
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    if row.enabled == 1 {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "TOTP 已启用",
+        ));
+    }
+    let enc = row
+        .secret_enc
+        .as_deref()
+        .ok_or_else(|| ApiError::bad("请先 setup 获取 secret"))?;
+    let secret = v.decrypt_secret(enc).map_err(ApiError::internal)?;
+    if !v.verify(&secret, &b.code, now_secs(&st)) {
+        return Err(ApiError::bad("动态码校验失败"));
+    }
+    let (_codes, csv) = crate::security::totp::gen_recovery_codes();
+    let uid = u.uid.clone();
+    let csv2 = csv.clone();
+    st.db
+        .send(move |conn| crate::db::query::users::enable_totp(conn, &uid, &csv2))
+        .await
+        .map_err(ApiError::internal)?;
+    let mut e = AuditEvent::new(
+        st.now_ms(),
+        uuid::Uuid::now_v7().to_string(),
+        EventType::TotpEnable,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(u.uid.clone());
+    e.actor_name = Some(u.username.clone());
+    e.severity = crate::audit::Severity::High;
+    st.audit.emit(e);
+    Ok(Json(json!({
+        "ok": true,
+        "recovery": "GET /api/nexbea/security/totp/recovery 一次性获取（重发作废旧组）",
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TotpDisableBody {
+    #[serde(default)]
+    pub password: String,
+}
+
+/// `POST .../totp/disable {password}`：口令复核（拆除二次因子必须证明
+/// 第一因子在手）⇒ 清 secret/恢复码。审计 totp_disable。
+pub async fn totp_disable(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+    JsonBody(b): JsonBody<TotpDisableBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let hash = st
+        .db
+        .send({
+            let uid = u.uid.clone();
+            move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT password_hash FROM nexbea_users WHERE id=?1",
+                        rusqlite::params![uid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok())
+            }
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    let ok = hash
+        .as_deref()
+        .map(|h| argon::verify_password(h, &b.password))
+        .unwrap_or(false);
+    if !ok {
+        return Err(ApiError::unauthorized("口令错误"));
+    }
+    let uid = u.uid.clone();
+    st.db
+        .send(move |conn| crate::db::query::users::disable_totp(conn, &uid))
+        .await
+        .map_err(ApiError::internal)?;
+    let mut e = AuditEvent::new(
+        st.now_ms(),
+        uuid::Uuid::now_v7().to_string(),
+        EventType::TotpDisable,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(u.uid.clone());
+    e.actor_name = Some(u.username.clone());
+    e.severity = crate::audit::Severity::High;
+    st.audit.emit(e);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET .../totp/recovery`：**每次调用重铸** 10 码（旧组即刻作废）——
+/// 库里只有 SHA-256 哈希，明文不可能回读；「一次性」由此实现。
+/// 审计 config_refresh（target=totp_recovery_reissue）。
+pub async fn totp_recovery(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _v = vault_of(&st)?;
+    let row = st
+        .db
+        .send({
+            let uid = u.uid.clone();
+            move |conn| crate::db::query::users::totp_row(conn, &uid)
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    if row.enabled != 1 {
+        return Err(ApiError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "TOTP 未启用",
+        ));
+    }
+    let (codes, csv) = crate::security::totp::gen_recovery_codes();
+    let uid = u.uid.clone();
+    st.db
+        .send(move |conn| crate::db::query::users::set_recovery_codes(conn, &uid, &csv))
+        .await
+        .map_err(ApiError::internal)?;
+    let mut e = AuditEvent::new(
+        st.now_ms(),
+        uuid::Uuid::now_v7().to_string(),
+        EventType::ConfigRefresh,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(u.uid.clone());
+    e.actor_name = Some(u.username.clone());
+    e.target_type = Some("totp_recovery".into());
+    e.reason = Some("reissue_invalidate_old".into());
+    e.severity = crate::audit::Severity::Medium;
+    st.audit.emit(e);
+    Ok(Json(json!({
+        "recovery_codes": codes,
+        "note": "一次性展示；再次调用将作废旧组",
+    })))
+}

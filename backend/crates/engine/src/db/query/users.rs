@@ -139,6 +139,77 @@ pub fn set_permanent_lock(conn: &mut Connection, user_id: &str) -> Result<()> {
     Ok(())
 }
 
+// —————————————————————————— TOTP（§7.2 #9/#10，M4.6）——————————————————————————
+
+/// TOTP 行（登录门与生命周期端点共用；密文只进不出）。
+#[derive(Debug, Clone, Default)]
+pub struct TotpRow {
+    pub enabled: i32,
+    pub secret_enc: Option<String>,
+    pub failed_streak: i32,
+    pub recovery: Option<String>,
+}
+
+pub fn totp_row(conn: &Connection, user_id: &str) -> Result<Option<TotpRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT totp_enabled, totp_secret_enc, totp_failed_streak, recovery_codes FROM nexbea_users WHERE id=?1",
+            params![user_id],
+            |r| {
+                Ok(TotpRow {
+                    enabled: r.get::<_, Option<i32>>(0)?.unwrap_or(0),
+                    secret_enc: r.get(1)?,
+                    failed_streak: r.get::<_, Option<i32>>(2)?.unwrap_or(0),
+                    recovery: r.get(3)?,
+                })
+            },
+        )
+        .ok())
+}
+
+/// setup：暂存加密 secret（enabled 不动=待启用态；重复 setup 覆盖待启用串）。
+pub fn set_totp_pending(conn: &mut Connection, user_id: &str, secret_enc: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE nexbea_users SET totp_secret_enc=?2, totp_failed_streak=0, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+        params![user_id, secret_enc],
+    )?;
+    Ok(())
+}
+
+/// enable 校验通过：启用 + 落恢复码哈希表（旧码作废）。
+pub fn enable_totp(conn: &mut Connection, user_id: &str, recovery_csv: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE nexbea_users SET totp_enabled=1, totp_failed_streak=0, recovery_codes=?2, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+        params![user_id, recovery_csv],
+    )?;
+    Ok(())
+}
+
+/// disable：二次因子整体拆除（密文/恢复码/连击一并清）。
+pub fn disable_totp(conn: &mut Connection, user_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE nexbea_users SET totp_enabled=0, totp_secret_enc=NULL, totp_failed_streak=0, recovery_codes=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+        params![user_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_totp_streak(conn: &mut Connection, user_id: &str, n: i32) -> Result<()> {
+    conn.execute(
+        "UPDATE nexbea_users SET totp_failed_streak=?2 WHERE id=?1",
+        params![user_id, n],
+    )?;
+    Ok(())
+}
+
+/// 恢复码集合替换（重发一次性码=旧集合立即作废）。
+pub fn set_recovery_codes(conn: &mut Connection, user_id: &str, csv: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE nexbea_users SET recovery_codes=?2, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+        params![user_id, csv],
+    )?;
+    Ok(())
+}
 /// 面板/CLI 解锁。
 pub fn clear_lock(conn: &mut Connection, user_id: &str) -> Result<()> {
     conn.execute(

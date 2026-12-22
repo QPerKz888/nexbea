@@ -15,8 +15,9 @@ fn main() -> Result<()> {
     match task {
         "check" => check(),
         "audit-v1" => audit_v1::run(),
+        "audit-purge" => audit_purge(&args[1..]),
         "repro" => repro(),
-        other => bail!("未知任务: {other}（可用: check | audit-v1 | repro）"),
+        other => bail!("未知任务: {other}（可用: check | audit-v1 | audit-purge | repro）"),
     }
 }
 
@@ -52,13 +53,17 @@ fn check() -> Result<()> {
 
     cargo(&dir, &["fmt", "--all", "--", "--check"])?;
 
-    // clippy：v1（default）/ v2 / platform 三条轨道 × engine；xtask 自身单独轨道。
+    // clippy：v1 / v2 / platform 三条轨道 × engine（M4.7 起 default 清空，
+    // 轨道一律显式点名）；xtask 自身单独轨道。
     cargo(
         &dir,
         &[
             "clippy",
             "-p",
             "engine",
+            "--no-default-features",
+            "--features",
+            "v1",
             "--all-targets",
             "--",
             "-D",
@@ -108,8 +113,19 @@ fn check() -> Result<()> {
         ],
     )?;
 
-    // test 三轨道（§10：xtask check = cargo test v1/v2/platform 全量）
-    cargo(&dir, &["test", "-p", "engine"])?;
+    // test 三轨道（§10：xtask check = cargo test v1/v2/platform 全量；
+    // M4.7 起 default 清空，v1 轨道同样显式 --no-default-features --features v1）
+    cargo(
+        &dir,
+        &[
+            "test",
+            "-p",
+            "engine",
+            "--no-default-features",
+            "--features",
+            "v1",
+        ],
+    )?;
     cargo(
         &dir,
         &[
@@ -138,19 +154,79 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+/// `cargo xtask audit-purge [nexbea CLI 透传参数…]`：审计 180d 到期清理
+/// （§6.2-V9）。**实体在 engine**（`nexbea audit-purge`，同一 open+migrate+留痕
+/// 路径）——xtask 只做定位与转发，杜绝清理 SQL 的第二真相源。
+fn audit_purge(extra: &[String]) -> Result<()> {
+    let dir = backend_dir();
+    println!(
+        "$ cargo run --quiet --no-default-features --features v1 --bin nexbea -- audit-purge {}",
+        extra.join(" ")
+    );
+    let status = Command::new(env!("CARGO"))
+        .current_dir(&dir)
+        .args([
+            "run",
+            "--quiet",
+            "--no-default-features",
+            "--features",
+            "v1",
+            "--bin",
+            "nexbea",
+            "--",
+            "audit-purge",
+        ])
+        .args(extra)
+        .status()?;
+    if !status.success() {
+        bail!("audit-purge 失败（exit {:?}）", status.code());
+    }
+    Ok(())
+}
+
 fn repro() -> Result<()> {
     // M4.6 完整实现（SOURCE_DATE_EPOCH + 双构建 sha256 相等 + rust-embed deterministic）。
-    // M1：先固化流程面 —— 构建两次（默认 v1），比较 nexbea exe 哈希。
+    // M1：先固化流程面 —— 构建两次（M4.7 起轨道显式：v1 发行轨），比较 nexbea exe 哈希。
     let dir = backend_dir();
     std::env::set_var("SOURCE_DATE_EPOCH", "1735689600"); // 2025-01-01T00:00:00Z 固定值
-    cargo(&dir, &["build", "--release"])?;
+    cargo(
+        &dir,
+        &[
+            "build",
+            "--release",
+            "--no-default-features",
+            "--features",
+            "v1",
+        ],
+    )?;
     let exe = dir.join("target/release/nexbea.exe");
     if !exe.is_file() {
         bail!("未找到发行产物 {exe:?}（非 Windows 宿主请调整文件名）");
     }
     let h1 = sha256_file(&exe)?;
-    cargo(&dir, &["clean", "-p", "engine"])?;
-    cargo(&dir, &["build", "--release"])?;
+    // 强制第二次为**真重编译**（2026-12-23 M4.6 复核发现）：`cargo clean -p engine`
+    // 在本机工具链布局下未清全 engine 的 rlib/fingerprint，第二次构建退化为
+    // 仅重链接 ⇒ 旧实现验证的是链接确定性而非编译确定性。改为逐字节重写
+    // lib.rs（内容零变化、mtime 更新）+ 删除产物 exe ⇒ cargo 必须重新 codegen
+    // engine lib 并重新链接。链接期确定性由 `.cargo/config.toml` 的
+    // `-Clink-arg=-Brepro`（cfg(windows)）保证：MSVC 链接器可复现模式
+    // （TimeDateStamp=内容哈希、PDB GUID=确定性派生）——否则 debug=1 的
+    // PE 每次链接随机化 24 字节（实测 2 次全量编译 diff 恰为
+    // PE 时间戳 2B + 三处 CodeView 字段 6B + PDB GUID 16B）。
+    std::fs::remove_file(&exe).ok();
+    let librs = dir.join("crates/engine/src/lib.rs");
+    let bytes = std::fs::read(&librs)?;
+    std::fs::write(&librs, &bytes)?;
+    cargo(
+        &dir,
+        &[
+            "build",
+            "--release",
+            "--no-default-features",
+            "--features",
+            "v1",
+        ],
+    )?;
     let h2 = sha256_file(&exe)?;
     if h1 != h2 {
         bail!("repro 失败: 两次构建哈希不一致 {h1} != {h2}");

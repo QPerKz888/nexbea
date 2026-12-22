@@ -32,8 +32,15 @@ struct Cli {
 enum Cmd {
     /// 运行面板（默认子命令；代理平面 M2 起随进程启动）
     Run,
-    /// 桥模式（v2 feature；M4.5 实装，当前报模式校验错）
-    Bridge,
+    /// 桥模式（v2 feature，§5.6）：免部署 EXE 桥 = 矿机 LAN 口 ⇄ 官方 auto wss
+    Bridge {
+        /// 首启向导（默认端口组/防火墙/矿机示例 → bridge.toml）
+        #[arg(long)]
+        wizard: bool,
+        /// 配合 --wizard：非交互冒烟（只用默认值，不落盘不改防火墙）
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// 重设随机口令 + 清零锁定 + token_epoch+1（§7.1；critical 审计）
     ResetPassword {
         #[arg(long)]
@@ -48,6 +55,12 @@ enum Cmd {
     AuditExport {
         #[arg(long, default_value = "audit-export.csv")]
         out: PathBuf,
+    },
+    /// 审计到期清理（§6.2-V9/参数表 #21：保留 ≥180 天；RENAME+重建路径，
+    /// 全程在新表落 audit_purge critical 留痕。xtask audit-purge 的实体）
+    AuditPurge {
+        #[arg(long, default_value_t = 180)]
+        retention_days: i64,
     },
 }
 
@@ -78,16 +91,48 @@ fn main() -> Result<()> {
             )?;
             engine::run(cfg)
         }
-        Some(Cmd::Bridge) => {
+        Some(Cmd::Bridge {
+            wizard: _wizard,
+            dry_run: _dry_run,
+        }) => {
             // §2.4：bridge 模式要求 v2 feature，不满足 → 报错退出不降级。
             engine::RunMode::Bridge
                 .validate_against_build()
                 .map_err(anyhow::Error::msg)?;
-            anyhow::bail!("bridge 隧道实装在 M4.5（T14）；当前 M1 骨架仅校验模式/feature")
+            #[cfg(feature = "v2")]
+            {
+                let (wizard, dry_run) = (_wizard, _dry_run);
+                if wizard {
+                    return engine::bridge::wizard::run(&cli.data_dir, dry_run);
+                }
+                let mut cfg = engine::config::LoadedConfig::load(
+                    &cli.data_dir,
+                    engine::config::LoadPurpose::Run,
+                )?;
+                // CLI 子命令优先于 [mode]（§2.4：--mode/子命令 > 配置文件）
+                cfg.proxy.mode = Some(engine::config::proxy_toml::ModeSection {
+                    name: "bridge".into(),
+                });
+                engine::run(cfg)
+            }
+            #[cfg(not(feature = "v2"))]
+            anyhow::bail!("本构建无桥面"); // validate_against_build 已拦截，理论不可达
         }
         Some(Cmd::ResetPassword { username }) => reset_password(&cli.data_dir, username.as_deref()),
         Some(Cmd::Lock { username }) => lock_account(&cli.data_dir, username.as_deref()),
         Some(Cmd::AuditExport { out }) => audit_export(&cli.data_dir, &out),
+        Some(Cmd::AuditPurge { retention_days }) => {
+            let mut conn = open_migrated(&cli.data_dir)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as i64;
+            let r = engine::audit::purge::purge(&mut conn, retention_days, now)?;
+            println!(
+                "audit-purge ok: 保留 {} 行 / 清除 {} 行（cutoff={}ms, 退场表={}）；留痕已写入新表",
+                r.kept, r.purged, r.cutoff_ms, r.retired_table
+            );
+            Ok(())
+        }
     }
 }
 

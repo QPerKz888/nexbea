@@ -64,6 +64,51 @@ impl ProxyTestApp {
         Self::with_section_ca(section, extra_ca_pem).await
     }
 
+    /// v2：代理平面 + fee 句柄一体装配（T6/T16；返回 (app, fee access)）。
+    /// 不 spawn 拉取 loop——测试手动驱动 `poll_coin`/tick，语义确定性。
+    #[cfg(feature = "v2")]
+    pub async fn with_proxy_and_fee(
+        reject_invalid_shares: bool,
+        low_diff_check: bool,
+        runtime: nexbea::fee::FeeRuntimeConfig,
+    ) -> (Self, std::sync::Arc<nexbea::fee::FeeAccess>) {
+        let mut app = TestApp::new().await;
+        let access = app.attach_fee(runtime).await;
+        let section = nexbea::config::proxy_toml::ProxySection {
+            bind: "127.0.0.1".into(),
+            reject_invalid_shares,
+            low_diff_check,
+            handshake_timeout_secs: 3,
+            subscribe_per_min: 3,
+            per_ip_conns: 64,
+            accept_per_sec: 1000,
+            accept_burst: 2000,
+            tls_ca_pem: None,
+            softban_secs: 600_000,
+            flood_ban_secs: 600_000,
+        };
+        let tls_client = nexbea::proxy::connection::pool_client_config(None).unwrap();
+        let deps = std::sync::Arc::new(nexbea::proxy::ProxyDeps {
+            db: app.state.db.clone(),
+            audit: app.state.audit.clone(),
+            stats: app.state.stats.clone(),
+            tls_client,
+            cfg: std::sync::Arc::new(section),
+            fee: Some(access.clone()),
+            notify: nexbea::notify::NotifyHandle::disabled(),
+        });
+        let sup = nexbea::proxy::server::ProxySupervisor::new(deps);
+        app.state.proxy = Some(sup.clone());
+        app.router = router::build(app.state.clone());
+        (
+            Self {
+                app,
+                supervisor: sup,
+            },
+            access,
+        )
+    }
+
     pub async fn with_section_ca(
         section: nexbea::config::proxy_toml::ProxySection,
         extra_ca_pem: Option<&[u8]>,
@@ -77,6 +122,10 @@ impl ProxyTestApp {
             stats: stack_app.state.stats.clone(),
             tls_client,
             cfg: std::sync::Arc::new(section),
+            // 若测试先 attach_fee 到 state，代理平面复用同一 fee 句柄（T6/T16）。
+            #[cfg(feature = "v2")]
+            fee: stack_app.state.fee.clone(),
+            notify: nexbea::notify::NotifyHandle::disabled(),
         });
         let sup = nexbea::proxy::server::ProxySupervisor::new(deps);
         let mut st = stack_app.state.clone();
@@ -280,8 +329,56 @@ impl TestApp {
     pub async fn post(&self, path: &str, body: &str, ip: &str) -> Resp {
         self.call(Method::POST, path, body, None, ip).await
     }
+    pub async fn get(&self, path: &str, ip: &str) -> Resp {
+        self.call(Method::GET, path, "", None, ip).await
+    }
+    /// 附带额外请求头（If-None-Match 等条件请求面）。
+    pub async fn call_with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+        ip: &str,
+        headers: &[(&str, String)],
+    ) -> Resp {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("user-agent", "nexbea-test")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        if let Some(t) = token {
+            req.headers_mut().insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {t}")).unwrap(),
+            );
+        }
+        for (k, v) in headers {
+            req.headers_mut().insert(
+                HeaderName::from_lowercase(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        let peer = format!("{ip}:12345")
+            .parse::<std::net::SocketAddr>()
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        Resp::from_response(resp).await
+    }
+    pub async fn put_authorized(&self, path: &str, body: &str, token: &str, ip: &str) -> Resp {
+        self.call(Method::PUT, path, body, Some(token), ip).await
+    }
+    pub async fn delete_authorized(&self, path: &str, token: &str, ip: &str) -> Resp {
+        self.call(Method::DELETE, path, "", Some(token), ip).await
+    }
     pub async fn get_authorized(&self, path: &str, token: &str, ip: &str) -> Resp {
         self.call(Method::GET, path, "", Some(token), ip).await
+    }
+    pub async fn post_authorized(&self, path: &str, body: &str, token: &str, ip: &str) -> Resp {
+        self.call(Method::POST, path, body, Some(token), ip).await
     }
 
     /// 等待异步审计/DB 通道排空：投递一个哨兵命令并等待（同一单写者串行 ⇒ 之前作业已落库）。
@@ -359,6 +456,198 @@ impl TestApp {
             .send(move |conn| nexbea::db::query::audit::count_by_event(conn, &ev))
             .await
             .unwrap()
+    }
+}
+
+#[cfg(feature = "v2")]
+impl TestApp {
+    /// 挂 fee 句柄并重建 router（T7/T19 面板面；不 spawn loop，手动驱动）。
+    pub async fn attach_fee(
+        &mut self,
+        runtime: nexbea::fee::FeeRuntimeConfig,
+    ) -> std::sync::Arc<nexbea::fee::FeeAccess> {
+        let access = nexbea::fee::FeeAccess::new(
+            self.state.db.clone(),
+            self.state.audit.clone(),
+            self.state.stats.clone(),
+            self.clock.clone() as std::sync::Arc<dyn nexbea::security::Clock>,
+            runtime,
+            nexbea::proxy::connection::pool_client_config(None).unwrap(),
+            format!("test-{}", &uuid::Uuid::now_v7().simple().to_string()[..8]),
+        );
+        access.bootstrap_load().await;
+        self.state.fee = Some(access.clone());
+        self.router = router::build(self.state.clone());
+        access
+    }
+
+    /// 播种 wallets 行（T6 INV-1 触发门用；走生产 upsert 路径）。
+    pub async fn seed_wallet(&self, w: &nexbea::models::wallet::WalletRow) {
+        let w = w.clone();
+        self.state
+            .db
+            .send(move |conn| nexbea::db::query::wallets::upsert_wallet(conn, &w))
+            .await
+            .unwrap();
+    }
+
+    /// M4.5 测试装配：挂上桥运行态（§5.6 迷你面板面；TestClock 不推=退避
+    /// 窗恒放行；不自动 start——测试自备上游后 `rt.start()`）。
+    pub fn attach_bridge(
+        &mut self,
+        cfg: nexbea::bridge::BridgeConfig,
+    ) -> anyhow::Result<Arc<nexbea::bridge::BridgeRuntime>> {
+        let tls = nexbea::proxy::connection::pool_client_config(None)?;
+        let rt = nexbea::bridge::BridgeRuntime::new(
+            self._tmp.path().to_path_buf(),
+            cfg,
+            self.clock.clone() as Arc<dyn nexbea::security::Clock>,
+            tls,
+        );
+        self.state.bridge = Some(rt.clone());
+        self.router = router::build(self.state.clone());
+        Ok(rt)
+    }
+}
+
+#[cfg(feature = "platform")]
+impl TestApp {
+    /// 挂平台运营面（fee_config.json 落本实例 tempdir；seed=Some ⇒ 固定签名钥，
+    /// 测试可自 pin 公钥做「平台签→v2 验」闭环）。重建 router 使
+    /// `/api/nexbea/platform/*` 与公开 `/v1/*` 生效。
+    pub async fn attach_platform(
+        &mut self,
+        seed: Option<&str>,
+    ) -> Arc<nexbea::platform::PlatformRuntime> {
+        let rt = nexbea::platform::PlatformRuntime::for_test(
+            self._tmp.path().to_path_buf(),
+            self.state.db.clone(),
+            self.state.audit.clone(),
+            self.clock.clone() as Arc<dyn nexbea::security::Clock>,
+            seed,
+        )
+        .await
+        .unwrap();
+        self.state.platform = Some(rt.clone());
+        self.router = router::build(self.state.clone());
+        rt
+    }
+
+    /// 挂 auto 通道运行态（M4.4；**不**自动 start 任何监听器、不播种配置段、
+    /// 不 spawn 探测循环——测试经 API/DB 建行后显式 start；ws keepalive 与
+    /// Draining 宽限经返回值调小）。重建 router 使 `/api/nexbea/auto/*` 生效。
+    /// 前置：先 `attach_fee`（fee 句柄进 ProxyDeps）与 `attach_platform`
+    /// （币种表源）；两者缺位时 auto 照常工作（纯转发/空币种表=规则 5 兜底）。
+    pub fn attach_auto(
+        &mut self,
+        tuning: nexbea::auto::AutoTuning,
+    ) -> Arc<nexbea::auto::AutoRuntime> {
+        let tls_client = nexbea::proxy::connection::pool_client_config(None).unwrap();
+        let deps = Arc::new(nexbea::proxy::ProxyDeps {
+            db: self.state.db.clone(),
+            audit: self.state.audit.clone(),
+            stats: self.state.stats.clone(),
+            tls_client,
+            cfg: Arc::new(nexbea::config::proxy_toml::ProxySection {
+                handshake_timeout_secs: 5,
+                ..Default::default()
+            }),
+            fee: self.state.fee.clone(),
+            notify: nexbea::notify::NotifyHandle::disabled(),
+        });
+        let rt = nexbea::auto::AutoRuntime::new(
+            deps,
+            self.clock.clone() as Arc<dyn nexbea::security::Clock>,
+            tuning,
+            self.state.platform.clone(),
+        );
+        self.state.auto = Some(rt.clone());
+        self.router = router::build(self.state.clone());
+        rt
+    }
+
+    /// 播种 auto_listeners 行（DB 直写，绕开面板校验=夹具最小化；面板 CRUD
+    /// 自身由 api 用例覆盖）。
+    pub async fn seed_listener(
+        &self,
+        id: &str,
+        bind: &str,
+        transport: &str,
+        fee_bps: i64,
+        fee_wallet: Option<&str>,
+        default_coin: Option<&str>,
+    ) {
+        let (id, bind, transport) = (id.to_string(), bind.to_string(), transport.to_string());
+        let fw = fee_wallet.map(|w| w.to_string());
+        let dc = default_coin.map(|c| c.to_string());
+        let now = self.clock.now_ms();
+        self.state
+            .db
+            .send(move |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO auto_listeners(id, bind, transport, default_coin, fee_bps, fee_wallet, max_connections, desired_enabled, state, updated_at_ms)
+                     VALUES(?1,?2,?3,?4,?5,?6,65535,0,'stopped',?7)",
+                    rusqlite::params![id, bind, transport, dc, fee_bps, fw, now],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// 播种调度路由行（走 auto::routes::insert 生产同款打分）。
+    pub async fn seed_route(
+        &self,
+        listener_id: &str,
+        coin: &str,
+        pool: &str,
+        protocol: i64,
+        fee_bps: i64,
+        priority: i64,
+    ) -> i64 {
+        let (lid, coin, pool) = (listener_id.to_string(), coin.to_string(), pool.to_string());
+        let w = self
+            .state
+            .auto
+            .as_ref()
+            .expect("attach_auto first")
+            .tuning
+            .weights;
+        let now = self.clock.now_ms();
+        self.state
+            .db
+            .send(move |conn| {
+                nexbea::auto::routes::insert(
+                    conn, &lid, &coin, &pool, protocol, fee_bps, priority, &w, now,
+                )
+            })
+            .await
+            .unwrap()
+    }
+}
+
+/// 便捷：造 wallets 行（fee_bps/enabled 参数化；其余空观测位）。
+pub fn wallet_row(
+    id: &str,
+    server_id: &str,
+    addr: &str,
+    fee_bps: i32,
+    enabled: i32,
+) -> nexbea::models::wallet::WalletRow {
+    nexbea::models::wallet::WalletRow {
+        id: id.to_string(),
+        server_id: server_id.to_string(),
+        addr: addr.to_string(),
+        device: String::new(),
+        pool_address: String::new(),
+        pool_protocol: 0,
+        fee_bps,
+        enabled,
+        note: None,
+        status: 0,
+        error: None,
+        created_at: None,
+        updated_at: None,
     }
 }
 

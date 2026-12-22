@@ -76,11 +76,26 @@ async fn t12_per_ip_65th_concurrent_dropped() {
         let s = hold_conn(ip_x, 31000 + i, addr).await.expect("conn");
         held.push(s);
     }
-    // 第 65 条：并发闸 ⇒ 立即断（read 到 EOF）。
+    // 确定性收敛：handle_conn 在占槽前有一跳异步 DB 查禁（§7.5 闸序：bans→桶→
+    // 并发闸），负载下 64 条的占槽会被重排——第 65 条若先于某些连接占槽，会
+    // 「合法」落进空槽不被拒（闸的总量语义并未泄漏，被拒的只是别的连接）。
+    // 必须等闸真实占满 64 再测第 65 条，否则该测试是时序掷骰子。
+    // 上限 25ms×480≈12s：并发跑其他测试二进制时任务调度可被饿到秒级。
+    let mut live = 0u32;
+    for _ in 0..480 {
+        live = app.supervisor.live_gate_conns("srv-gate64").unwrap_or(0);
+        if live >= 64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(live, 64, "前 64 条应已全部占住闸槽（live=64），got {live}");
+    // 第 65 条：并发闸 ⇒ 立即断（read 到 EOF）。5s 只覆盖 FIN 投递（含被
+    // 饿后的调度延迟），不兼职「是否被拒」的判据（判据=上面的闸占用收敛）。
     let mut c65 = hold_conn(ip_x, 31100, addr).await.expect("65th connect");
     let mut buf = [0u8; 4];
     let r = tokio::time::timeout(
-        Duration::from_millis(700),
+        Duration::from_millis(5000),
         tokio::io::AsyncReadExt::read(&mut c65, &mut buf),
     )
     .await
@@ -126,46 +141,85 @@ async fn t12_accept_bucket_flood_throttled() {
         .await;
 
     let ip_x = loopback_ip(800);
-    let mut held = Vec::new();
-    let mut closed_immediately = 0usize;
+    // 并发洪泛：50 条一次性发起。旧口径「逐条 connect+60ms 探测」在负载下
+    // 把「瞬时」拉长成数秒，且令牌桶在异步 DB 查禁之后才决策——决策未完成的
+    // 连接还没收到 FIN，被误判为「通过」，实测瞬时通过虚高到 16~25。
+    let mut join = tokio::task::JoinSet::new();
     for i in 0..50u16 {
-        let Ok(mut s) = hold_conn(ip_x, 32000 + i, addr).await else {
-            continue;
-        };
-        // 被桶拒的连接会被立即 close：探测 0 字节读
+        join.spawn(async move { hold_conn(ip_x, 32100 + i, addr).await.ok() });
+    }
+    let mut conns: Vec<TcpStream> = Vec::new();
+    while let Some(r) = join.join_next().await {
+        if let Ok(Some(s)) = r {
+            conns.push(s);
+        }
+    }
+    // 并发洪泛本身可能有个位数 connect 被调度饿死在超时里——守恒断言按
+    // 实际建立数 N 逐条严格成立，不放松任何等式；下限 45 只是环境哨兵。
+    let n_conn = conns.len();
+    assert!(
+        n_conn >= 45,
+        "50 条里至少 45 条应完成 TCP 握手（backlog=4096），got {n_conn}"
+    );
+    // 服务端决策收敛：每条连接最终要么进 accept_throttled 计数，要么占住闸槽
+    //（per_ip=64 ≥ 50 ⇒ 过桶必占槽）⇒ throttled+live==N 即决策全部落定。
+    // 上限 50ms×240≈12s：与其他测试二进制并发时决策链（DB+闸）可被饿到秒级。
+    let guards = app.app.state.stats.0.guards();
+    let t0 = std::time::Instant::now();
+    let mut throttled = 0u64;
+    let mut live = 0u32;
+    let mut settled = false;
+    for _ in 0..240 {
+        throttled = guards.accept_throttled.load(Ordering::Relaxed);
+        live = app.supervisor.live_gate_conns("srv-bkt").unwrap_or(0);
+        if throttled as u32 + live == n_conn as u32 {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        settled,
+        "12s 内桶决策未收敛（throttled={throttled} live={live} n={n_conn}）"
+    );
+    let window = t0.elapsed();
+    // 客户端分类（决策已收敛 ⇒ 探测只覆盖 FIN 投递时延，1s 含饿后调度余量）：
+    // 被拒=已关闭（read 立刻 EOF）；通过=握手静默无数据（handshake_timeout=30s 内不断）。
+    let mut closed = 0usize;
+    for s in &mut conns {
         let mut b = [0u8; 1];
-        let eof = matches!(
+        if matches!(
             tokio::time::timeout(
-                Duration::from_millis(60),
-                tokio::io::AsyncReadExt::read(&mut s, &mut b)
+                Duration::from_millis(1000),
+                tokio::io::AsyncReadExt::read(s, &mut b)
             )
             .await,
             Ok(Ok(0))
-        );
-        if eof {
-            closed_immediately += 1;
-        } else {
-            held.push(s);
+        ) {
+            closed += 1;
         }
     }
-    let throttled = app
-        .app
-        .state
-        .stats
-        .0
-        .guards()
-        .accept_throttled
-        .load(Ordering::Relaxed);
-    assert!(
-        held.len() <= 10,
-        "瞬时通过数必须 ≤ burst(8)+per_second(1)+容差，got {}",
-        held.len()
+    let throttled = guards.accept_throttled.load(Ordering::Relaxed);
+    let live = app.supervisor.live_gate_conns("srv-bkt").unwrap_or(0);
+    let alive = conns.len() - closed;
+    // 守恒（双口径交叉核对）：客户端「被关闭」逐条 == 服务端 accept_throttled，
+    // 客户端「仍存活」逐条 == 闸槽占用；两路合起来恰为 50。
+    assert_eq!(
+        closed, throttled as usize,
+        "每条被关闭连接必须恰对应一次 accept_throttled（closed={closed} throttled={throttled}）"
     );
-    assert!(
-        throttled as usize >= closed_immediately && throttled >= 40,
-        "50−9≈41 条应进 accept_throttled 计数，got {throttled}/{closed_immediately}"
+    assert_eq!(
+        alive, live as usize,
+        "通过桶的连接必须都占着闸槽（alive={alive} live={live}）"
     );
-    drop(held);
+    // 瞬时通过 ≤ burst(8)+per_second(1)=9，再加决策窗口内的合法回补（1/s，
+    // 向上取整；空闲机 window<1s ⇒ 上界=10，与原容差同口径）。
+    let refill = window.as_secs_f64().ceil() as usize;
+    assert!(
+        alive <= 9 + refill,
+        "瞬时通过数必须 ≤ burst(8)+per_second(1)+窗口回补({window:?})，got {alive}"
+    );
+    drop(conns);
 }
 
 // —————————————————————————— /api/sys/info 计数可见 ——————————————————————————
@@ -183,13 +237,16 @@ async fn t12_sys_info_exposes_guard_counters() {
     for i in 0..64u16 {
         // 该 app 的 accept 桶是默认 1/s ⇒ 只能慢慢攒；改用握手静默 + 少量即可
         //（本测试重点是「计数出现在 API」而非数量精度）。
-        if let Ok(s) = tokio::time::timeout(
-            Duration::from_millis(1200),
+        // 3s×64 上限内逐条攒；个别条被调度饿死则跳过（本测试判据是
+        // 「计数出现在 API」，不依赖精确条数；被饿跳过的连接在服务端
+        // 照常走桶，不损失 accept_throttled 递增判据）。
+        if let Ok(Ok(s)) = tokio::time::timeout(
+            Duration::from_millis(3000),
             hold_conn(ip_x, 33000 + i, addr),
         )
         .await
         {
-            held.push(s.unwrap());
+            held.push(s);
         }
     }
     let uid = app.app.seed_admin("root", "Passw0rd!x").await;

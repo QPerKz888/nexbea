@@ -229,21 +229,87 @@ pub fn parse_pool_addr(s: &str) -> Option<(String, u16)> {
 /// 上游要求 TLS 时进入；同机 mock 池毫秒级，蓝本 §8 M2 指标留裕量）。
 pub const POOL_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
 
+/// 池建连失败的**重试类别**（首连侧决策；运行期 failover 语义不受影响）：
+/// - `Extended`：对端 accept 调度慢/全局 TCP 资源紧张（超时、ENOBUFS、
+///   EADDRNOTAVAIL）——瞬态「忙」，首连在长预算内重试；
+/// - `Brief`：连接被拒（含 backlog 溢出时的内核 RST，与「端口死亡」不可区分）
+///   ——§B4 探测语义仍以快速失败为主，但真实池在 accept 风暴下也会瞬时 RST，
+///   故给一个必须远小于下游等待窗口的短预算（all_pools_dead：帧必须 <5s 到）；
+/// - `None`：确定性失败（地址非法/TLS 协议拒绝），立即切下一候选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolConnectRetry {
+    Extended,
+    Brief,
+    None,
+}
+
+#[derive(Debug)]
+pub struct PoolConnectError {
+    pub msg: String,
+    pub retry: PoolConnectRetry,
+}
+
+impl std::fmt::Display for PoolConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl std::error::Error for PoolConnectError {}
+
+/// OS 错误 → 重试类别（仅 connect/握手失败路径调用）。
+fn classify_connect_io_err(e: &std::io::Error) -> PoolConnectRetry {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::ConnectionRefused => PoolConnectRetry::Brief,
+        // Windows: 10049=WSAEADDRNOTAVAIL 10055=WSAENOBUFS；Linux: 由 kind 映射
+        K::AddrNotAvailable | K::OutOfMemory => PoolConnectRetry::Extended,
+        _ if cfg!(windows) => match e.raw_os_error() {
+            Some(10049) | Some(10055) => PoolConnectRetry::Extended,
+            _ => PoolConnectRetry::None,
+        },
+        _ => PoolConnectRetry::None,
+    }
+}
+
 /// 连一个上游（tls=false ⇔ connect_mode=0 tcp；true ⇔ 1 ssl）。
+/// Err 载荷见 [`PoolConnectError`]。
 pub async fn connect_pool(
     addr: &str,
     tls: bool,
     client_cfg: &Arc<rustls::ClientConfig>,
 ) -> anyhow::Result<Conn> {
-    let (host, port) =
-        parse_pool_addr(addr).ok_or_else(|| anyhow::anyhow!("pool address invalid: {addr:?}"))?;
-    let stream = tokio::time::timeout(
+    let (host, port) = match parse_pool_addr(addr) {
+        Some(v) => v,
+        None => {
+            return Err(PoolConnectError {
+                msg: format!("pool address invalid: {addr:?}"),
+                retry: PoolConnectRetry::None,
+            }
+            .into())
+        }
+    };
+    let stream = match tokio::time::timeout(
         POOL_CONNECT_TIMEOUT,
         TcpStream::connect((host.as_str(), port)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("pool connect timeout: {host}:{port}"))?
-    .map_err(|e| anyhow::anyhow!("pool connect error {host}:{port}: {e}"))?;
+    {
+        Err(_) => {
+            return Err(PoolConnectError {
+                msg: format!("pool connect timeout: {host}:{port}"),
+                retry: PoolConnectRetry::Extended,
+            }
+            .into())
+        }
+        Ok(Err(e)) => {
+            return Err(PoolConnectError {
+                msg: format!("pool connect error {host}:{port}: {e}"),
+                retry: classify_connect_io_err(&e),
+            }
+            .into())
+        }
+        Ok(Ok(s)) => s,
+    };
     let _ = stream.set_nodelay(true);
     if !tls {
         return Ok(Conn::new_tcp(stream));
@@ -252,11 +318,32 @@ pub async fn connect_pool(
         .or_else(|_| ServerName::try_from("localhost"))
         .map_err(|e| anyhow::anyhow!("pool host name invalid: {e}"))?;
     let connector = TlsConnector::from(client_cfg.clone());
-    let tls_stream = tokio::time::timeout(Duration::from_secs(2), connector.connect(sni, stream))
-        .await
-        .map_err(|_| anyhow::anyhow!("pool tls handshake timeout"))?
-        .map_err(|e| anyhow::anyhow!("pool tls handshake error: {e}"))?;
+    let tls_stream =
+        match tokio::time::timeout(Duration::from_secs(2), connector.connect(sni, stream)).await {
+            Err(_) => {
+                return Err(PoolConnectError {
+                    msg: "pool tls handshake timeout".into(),
+                    retry: PoolConnectRetry::Extended,
+                }
+                .into())
+            }
+            Ok(Err(e)) => {
+                return Err(PoolConnectError {
+                    msg: format!("pool tls handshake error: {e}"),
+                    retry: classify_connect_io_err(&e),
+                }
+                .into())
+            }
+            Ok(Ok(s)) => s,
+        };
     Ok(Conn::new_tls_client(tls_stream))
+}
+
+/// 首连重试决策读取的错误类别（非 PoolConnectError 一律 None=不重试）。
+pub fn pool_connect_retry_class(err: &anyhow::Error) -> PoolConnectRetry {
+    err.downcast_ref::<PoolConnectError>()
+        .map(|e| e.retry)
+        .unwrap_or(PoolConnectRetry::None)
 }
 
 /// 矿机侧 TLS 升级（accept 后握手；整体超时由 server.rs 的会话闸控制）。

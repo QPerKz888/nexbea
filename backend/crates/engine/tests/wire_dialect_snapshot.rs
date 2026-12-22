@@ -257,6 +257,44 @@ async fn v1_route_surface_negative_samples() {
             )
             .await;
         assert_eq!(ok.status, 201, "带确认句放行，实际 {}", ok.body_str());
+        // M4.1 语义收紧后 verify 走真实判据：需挂 fee 句柄 + servers 行存在，
+        // 未知 (wallet,worker) 回 200 诚实空态（T19-⑥ 同源）。
+        // 注：本分支在 v1 构建**运行时**不执行，但整文件三轨都编译 ⇒
+        // fee 符号必须 `#[cfg]` 门控（v1 编译单元无 nexbea::fee）。
+        #[cfg(feature = "v2")]
+        let mut app = app;
+        #[cfg(not(feature = "v2"))]
+        let app = app;
+        #[cfg(feature = "v2")]
+        {
+            app.attach_fee(nexbea::fee::FeeRuntimeConfig::default())
+                .await;
+            let row = nexbea::models::server::ServerRow {
+                id: "s1".into(),
+                port: 888,
+                name: Some("verify-probe".into()),
+                currency: Some("ETC".into()),
+                category: None,
+                protocol: 0,
+                limit_connections: 65535,
+                pool_address: Some("127.0.0.1:9".into()),
+                pool_address2: None,
+                connect_mode: 0,
+                connect_mode2: 0,
+                mode: 0,
+                status: 0,
+                error: None,
+                nc: 0,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            app.state
+                .db
+                .send(move |conn| nexbea::db::query::servers::insert_server(conn, &row))
+                .await
+                .unwrap();
+        }
+        #[cfg(feature = "v2")]
         let fv = app
             .get_authorized(
                 "/fee/verify?wallet=0x1&worker=w1&port=888",
@@ -264,7 +302,13 @@ async fn v1_route_surface_negative_samples() {
                 "127.0.0.1",
             )
             .await;
-        assert_eq!(fv.status, 200);
+        #[cfg(feature = "v2")]
+        assert_eq!(
+            fv.status,
+            200,
+            "v2 面已注册 ⇒ 诚实空态 200: {}",
+            fv.body_str()
+        );
         // 精确匹配面：缺参 → 同构 404（无枚举面）
         let fv_bad = app
             .get_authorized("/fee/verify?wallet=0x1", &token, "127.0.0.1")

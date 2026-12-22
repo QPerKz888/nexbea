@@ -157,6 +157,7 @@ impl PortGate {
 struct Running {
     stop_tx: watch::Sender<bool>,
     addr: SocketAddr,
+    gate: Arc<PortGate>,
 }
 
 /// 端口 supervisor（热启停：`POST /api/port/{id}/start|stop` + 启动编排）。
@@ -183,6 +184,18 @@ impl ProxySupervisor {
 
     pub fn running_ids(&self) -> Vec<String> {
         self.running.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// 闸后在活下游连接数（该端口 `PortGate` 已占槽总量；拒绝路径不占槽）。
+    /// 用途：观测面 + 测试的**确定性收敛判据**——`handle_conn` 在占槽前有一跳
+    /// 异步 DB 查禁，负载下各连接的占槽顺序会被重排；依赖「第 N 条必然被拒」
+    /// 的时序假设是 flaky 根源，正确做法是等闸真实到位再断言。
+    pub fn live_gate_conns(&self, server_id: &str) -> Option<u32> {
+        self.running
+            .lock()
+            .unwrap()
+            .get(server_id)
+            .map(|r| r.gate.live_conns())
     }
 
     /// 运行参数面（start 路由读 reject 开关等）。
@@ -235,6 +248,7 @@ impl ProxySupervisor {
         let listener = lsock.listen(4096)?;
         let addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = watch::channel(false);
+        let gate = PortGate::new(&spec, &self.deps.cfg);
         {
             let mut r = self.running.lock().unwrap();
             // 并发 start 竞态：后到者复用先绑定的监听（自己的 listener 随作用域丢弃）
@@ -246,12 +260,21 @@ impl ProxySupervisor {
                 Running {
                     stop_tx: stop_tx.clone(),
                     addr,
+                    gate: gate.clone(),
                 },
             );
         }
         let sup = self.clone();
         tokio::spawn(async move {
-            accept_loop(sup.deps.clone(), spec, listener, tls_acceptor, stop_rx).await;
+            accept_loop(
+                sup.deps.clone(),
+                spec,
+                listener,
+                tls_acceptor,
+                gate,
+                stop_rx,
+            )
+            .await;
         });
         Ok(addr)
     }
@@ -290,13 +313,13 @@ async fn accept_loop(
     spec: Arc<PortSpec>,
     listener: TcpListener,
     tls_acceptor: Option<TlsAcceptor>,
+    gate: Arc<PortGate>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let port_rt = deps
         .stats
         .0
         .ensure_port(&spec.server_id, crate::app::now_ms());
-    let gate = PortGate::new(&spec, &deps.cfg);
     let env = Arc::new(PortEnv {
         deps: deps.clone(),
         spec: spec.clone(),
@@ -316,9 +339,16 @@ async fn accept_loop(
     loop {
         let accepted = tokio::select! {
             biased;
-            _ = stop_rx.changed(), if *stop_rx.borrow() => {
-                tracing::info!("========== Proxy Server Shutdown (port {}) ==========", spec.port);
-                break;
+            c = stop_rx.changed() => {
+                // 停机信号必须「resolved 后判定」而非 select 的 `if` 守卫：
+                // 守卫在本轮 select 构造时定格，期间 accept 一直 pending 时
+                // watch 的 false→true 翻转无人观察 ⇒ 无流量端口的 stop 热停
+                // 热停失效隐患（M4.4 T17 定位）；非停机变更 ⇒ 重新入列。
+                if c.is_ok() && *stop_rx.borrow() {
+                    tracing::info!("========== Proxy Server Shutdown (port {}) ==========", spec.port);
+                    break;
+                }
+                continue;
             }
             a = listener.accept() => a,
         };

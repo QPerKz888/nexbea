@@ -22,6 +22,7 @@ const meta = useMetaStore()
 
 const active = computed(() => route.name as string)
 const platformVisible = computed(() => meta.platformVisible)
+const bridgeVisible = computed(() => meta.info?.mode === 'bridge')
 const title = computed(() => (route.meta.titleKey ? t(String(route.meta.titleKey)) : 'Nexbea'))
 const locale = ref<NxLocale>(getLang())
 
@@ -64,8 +65,14 @@ async function logout() {
         <button v-if="platformVisible" class="mitem" :class="{ on: active === 'platform' }" @click="go('platform')">
           <span class="mi">⛁</span>{{ t('nav.platform') }}
         </button>
+        <button v-if="bridgeVisible" class="mitem" :class="{ on: active === 'bridge' }" @click="go('bridge')">
+          <span class="mi">⚯</span>{{ t('nav.bridge') }}
+        </button>
         <button class="mitem" :class="{ on: active === 'audit' }" @click="go('audit')">
           <span class="mi">≡</span>{{ t('nav.audit') }}
+        </button>
+        <button class="mitem" :class="{ on: active === 'security' }" @click="go('security')">
+          <span class="mi">⛨</span>{{ t('nav.security') }}
         </button>
         <button class="mitem" :class="{ on: active === 'settings' }" @click="go('settings')">
           <span class="mi">⚙</span>{{ t('nav.settings') }}

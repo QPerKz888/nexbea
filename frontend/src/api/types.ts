@@ -189,3 +189,33 @@ export interface WebTlsState {
   active: boolean
   message: string
 }
+
+// ——— M4.8 安全/桥面（后端 payload 形状对齐 web/api/{security,bridge}.rs）———
+export interface TotpStatus {
+  enabled: boolean
+  pending?: boolean
+}
+export interface WebhookState {
+  enabled: boolean
+  url_masked: string
+}
+export interface CertRow {
+  name: string
+  updated_at: string
+  fingerprint: string
+}
+export interface BridgeStatus {
+  mode: string
+  upstream_host_masked: string
+  tunnel: { uplink_state: string; next_retry_in_ms: number; backoff_failures: number; rtt_ms: number }
+  inflight: { buffered: number; cap: number; dropped_full: number; dropped_stale: number; peak: number }
+  lan_conns: number
+  lan_conns_peak: number
+  per_port: Record<string, number>
+  rejected_max: number
+  rejected_offline: number
+  dropped_nonsubmit_offline: number
+  max_miners: number
+  enable_beacon: boolean
+  map: { listen: string; coin: string }[]
+}

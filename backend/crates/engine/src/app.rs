@@ -170,20 +170,181 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
         .context("jwt_secret 缺失（首启应已生成）")?;
     let secret_bytes =
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &jwt_secret)?;
+    // TOTP 保管箱（§7.2 #9）：master_key 缺失/畸形 ⇒ None（端点如实 503，
+    // 不做静默兜底密钥——兜底=「加密但人人可解」的假安全）。
+    let totp_vault = match cfg.proxy.secrets.master_key.as_deref() {
+        Some(k) => match crate::security::totp::TotpVault::from_b64(k) {
+            Ok(v) => Some(Arc::new(v)),
+            Err(e) => {
+                tracing::warn!("[secrets] master_key 不可用（{e}）⇒ TOTP 生命周期端点将拒绝服务");
+                None
+            }
+        },
+        None => None,
+    };
     let stats = StatsHandle(StatsStore::new());
+
+    // —— 4a-v2. fee 装配（§3；cfg(v2)：v1 编译单元零 fee 代码=硬约束②；
+    // bridge 模式不装配 fee=T10 桥侧纯度——进程内不存在任何抽水/改派对象）——
+    #[cfg(feature = "v2")]
+    let fee_access = if matches!(cfg.run_mode()?, crate::RunMode::Bridge) {
+        None
+    } else {
+        let instance_hint = format!("engine-{}", &uuid::Uuid::now_v7().simple().to_string()[..8]);
+        let runtime = match cfg.proxy.fee.as_ref() {
+            Some(fs) => crate::fee::FeeRuntimeConfig {
+                platform_base_url: fs.platform_base_url.clone(),
+                poll_interval_ms: fs.poll_interval_secs.max(5) * 1000,
+                grace_ms: fs.offline_grace_secs as i64 * 1000,
+                pinned_pubkeys: fs.pinned_pubkeys.clone(),
+            },
+            None => crate::fee::FeeRuntimeConfig::default(),
+        };
+        if runtime.platform_base_url.is_some() && runtime.pinned_pubkeys.is_empty() {
+            tracing::warn!(
+                "[fee] platform_base_url 已配置但 pinned_pubkeys 为空 ⇒ \
+                 所有下发都将按验签失败处理（INV-2 无信任根=不采信，开发费恒 0）"
+            );
+        }
+        let access = crate::fee::FeeAccess::new(
+            db.clone(),
+            audit_handle.clone(),
+            stats.clone(),
+            clock.clone(),
+            runtime,
+            crate::proxy::connection::pool_client_config(None)?,
+            instance_hint,
+        );
+        access.bootstrap_load().await;
+        let (fee_stop, fee_rx) = tokio::sync::watch::channel(false);
+        access.spawn_loops(fee_rx);
+        let _ = fee_stop; // 进程退出即止（优雅停机=任务 drop + 最后一次 flush 在 loop 收尾）
+        Some(access)
+    };
+
+    // —— 4a-platform. 平台运营装配（§4；cfg(platform) 且 mode=platform——
+    // platform 构建的 engine/bridge 模式该面关闭：管理 API 如实 403，见
+    // platform::api::pf()；/v1/* 亦不服务，避免“没打算当平台”的实例被误连）——
+    #[cfg(feature = "platform")]
+    let platform_rt = match cfg.run_mode()? {
+        crate::RunMode::Platform => Some(
+            crate::platform::PlatformRuntime::bootstrap(
+                cfg.data_dir.clone(),
+                db.clone(),
+                audit_handle.clone(),
+                clock.clone(),
+                cfg.proxy.platform.as_ref(),
+            )
+            .await?,
+        ),
+        _ => None,
+    };
 
     // —— 4b. 代理平面依赖（M2）——
     let proxy_section = Arc::new(cfg.proxy.proxy.clone());
     let extra_ca = load_extra_ca(&cfg.data_dir, proxy_section.tls_ca_pem.as_deref())?;
     let tls_client = crate::proxy::connection::pool_client_config(extra_ca.as_deref())?;
+    // 告警出站（M4.8）：通道+投递任务先于代理平面装配；URL 实时读
+    // panel_settings（空=零出站），tls 复用池侧信任栈。
+    let (notify_handle, notify_rx) = crate::notify::channel();
+    crate::notify::spawn_webhook(db.clone(), tls_client.clone(), notify_rx);
     let proxy_deps = Arc::new(crate::proxy::ProxyDeps {
         db: db.clone(),
         audit: audit_handle.clone(),
         stats: stats.clone(),
         tls_client,
         cfg: proxy_section.clone(),
+        #[cfg(feature = "v2")]
+        fee: fee_access.clone(),
+        notify: notify_handle.clone(),
     });
+    #[cfg(feature = "platform")]
+    let auto_deps = proxy_deps.clone();
     let supervisor = crate::proxy::server::ProxySupervisor::new(proxy_deps);
+
+    // —— 4a2-auto. auto 通道运行态（§5；仅 platform 构建且 mode=platform——
+    // 声明源=proxy.toml [[auto_listener]] 播种 V18 表，此后面板 CRUD 以 DB 为
+    // 运行时真源；bootstrap 内含探测循环拉起 + desired 行自动 start）——
+    #[cfg(feature = "platform")]
+    let auto_rt = match cfg.run_mode()? {
+        crate::RunMode::Platform => {
+            let auto = crate::auto::AutoRuntime::new(
+                auto_deps,
+                clock.clone(),
+                crate::auto::AutoTuning::from_cfg(cfg.proxy.auto.as_ref()),
+                platform_rt.clone(),
+            );
+            auto.bootstrap(&cfg.proxy.auto_listener).await?;
+            Some(auto)
+        }
+        _ => None,
+    };
+
+    // —— 4a3-bridge. 桥运行态（§5.6；仅 mode=bridge 装配：出站直通 + 迷你
+    // 面板。bridge 模式不启动任何代理端口（下方 4c 跳过）⇒ ShareRouter/
+    // FeeAccess 均不存在=T10 桥侧纯度的运行期保证）——
+    #[cfg(feature = "v2")]
+    let bridge_rt = match cfg.run_mode()? {
+        crate::RunMode::Bridge => {
+            let base = cfg
+                .proxy
+                .bridge
+                .as_ref()
+                .map(crate::bridge::BridgeConfig::from_section);
+            let bcfg = crate::bridge::BridgeConfig::load(&cfg.data_dir, base.as_ref());
+            let rt = crate::bridge::BridgeRuntime::new(
+                cfg.data_dir.clone(),
+                bcfg,
+                clock.clone(),
+                crate::proxy::connection::pool_client_config(None)?,
+            );
+            let addrs = rt.start()?;
+            for a in &addrs {
+                println!("桥监听【{a}】开启（矿机池地址指向本机 LAN-IP:port）");
+            }
+            Some(rt)
+        }
+        _ => None,
+    };
+
+    // —— 4e. 面板 TLS 决策（M4.8，§8.2 web/tls 保名）：有效位=panel_settings
+    // DB 覆盖 ?? (legacy env || proxy.toml)；有效开且 certs 表有可用证书 ⇒
+    // rustls 监听；开而无证书=诚实 HTTP（/api/web/tls 如实披露 active=false）。
+    let cfg_tls_default = cfg.legacy.enable_web_tls || cfg.proxy.panel.enable_tls;
+    let panel_tls_enabled_eff = {
+        let db2 = db.clone();
+        db2.send(move |conn| crate::db::query::settings::web_tls_effective(conn, cfg_tls_default))
+            .await
+            .unwrap_or(cfg_tls_default)
+    };
+    let panel_tls_cfg = if panel_tls_enabled_eff {
+        match db
+            .clone()
+            .send(|conn| crate::db::query::servers::get_first_cert(conn))
+            .await
+            .ok()
+            .flatten()
+        {
+            Some((pem, key)) => {
+                match crate::proxy::connection::miner_server_config(pem.as_bytes(), key.as_bytes())
+                {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        tracing::warn!(
+                            "[tls] certs 表证书解析失败（{e}）⇒ 面板以 HTTP 服务；请重新上传证书"
+                        );
+                        None
+                    }
+                }
+            }
+            None => {
+                tracing::warn!("[tls] web TLS 已开但 certs 表无可用证书 ⇒ 面板以 HTTP 服务（先经 /api/nexbea/cert 上传）");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let state = AppState {
         db: db.clone(),
@@ -210,13 +371,27 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
             crate::RunMode::Platform => "platform",
             crate::RunMode::Bridge => "bridge",
         },
-        panel_tls_enabled: cfg.legacy.enable_web_tls || cfg.proxy.panel.enable_tls,
+        panel_tls_enabled: panel_tls_enabled_eff,
+        // 本次进程是否真的以 TLS 服务（证书缺位=false，重启生效语义如实）
+        panel_tls_active: panel_tls_cfg.is_some(),
+        #[cfg(feature = "v2")]
+        fee: fee_access,
+        #[cfg(feature = "platform")]
+        platform: platform_rt,
+        #[cfg(feature = "platform")]
+        auto: auto_rt,
+        #[cfg(feature = "v2")]
+        bridge: bridge_rt,
+        totp_vault,
     };
     GovernorGate::spawn_retain_task(Arc::new(GovernorGate::new()));
 
     // —— 4c. 拉起 status=2 端口（docs §B2-4；protocol=3 已被 bootstrap 裁决为 0，
-    // 双保险再过滤一次；bind 失败/缺证书=面板可见 error，不阻断其余端口）——
-    start_running_ports(&db, &supervisor).await;
+    // 双保险再过滤一次；bind 失败/缺证书=面板可见 error，不阻断其余端口）。
+    // bridge 模式跳过：桥=纯转发客户端，拉起任何代理端口都违背 §5.6/T10 ——
+    if !matches!(cfg.run_mode()?, crate::RunMode::Bridge) {
+        start_running_ports(&db, &supervisor).await;
+    }
 
     // —— 4d. scheduler（M2.5：30s sys_stats / 15min stats+nc / 45–60min currency / bans GC）——
     let (sched_stop, sched_rx) = tokio::sync::watch::channel(false);
@@ -231,20 +406,78 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
 
     // —— 5. 面板监听 ——
     let port = cfg.legacy.start_port.unwrap_or(cfg.proxy.panel.start_port);
-    let bind: std::net::IpAddr = cfg.proxy.panel.bind.parse().context("panel.bind 非法")?;
+    // bridge 模式迷你面板强制回环（§5.6：桥是便携件，管理面不对 LAN 开放；
+    // 矿机接入面由 bridge.map 各自监听器承担）。
+    let bind: std::net::IpAddr = if matches!(cfg.run_mode()?, crate::RunMode::Bridge) {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        cfg.proxy.panel.bind.parse().context("panel.bind 非法")?
+    };
     let router = web::router::build(state);
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     // 原版运维习惯（docs §B2-4：`web访问端口【23916】开启`），修复点=口令不再入 stdout。
-    println!(
-        "web访问端口【{port}】开启 (build={}, mode=engine)",
-        crate::BUILD_FEATURE
+    let mode_str = match cfg.run_mode()? {
+        crate::RunMode::Engine => "engine",
+        crate::RunMode::Platform => "platform",
+        crate::RunMode::Bridge => "bridge",
+    };
+    let server = async move {
+        match panel_tls_cfg {
+            Some(cfg_tls) => {
+                println!(
+                    "web访问端口【{port}】开启 [TLS] (build={}, mode={})",
+                    crate::BUILD_FEATURE,
+                    mode_str
+                );
+                axum_server::bind_rustls(
+                    std::net::SocketAddr::new(bind, port),
+                    axum_server::tls_rustls::RustlsConfig::from_config(cfg_tls),
+                )
+                .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .await
+                .map_err(|e| anyhow::anyhow!("面板 TLS 监听异常退出: {e}"))
+            }
+            None => {
+                let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+                println!(
+                    "web访问端口【{port}】开启 (build={}, mode={})",
+                    crate::BUILD_FEATURE,
+                    mode_str
+                );
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("面板监听异常退出: {e}"))
+            }
+        }
+    };
+    tokio::select! {
+        r = server => {
+            r.context("面板监听异常退出")?;
+        }
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("收到 Ctrl-C：进入优雅停机");
+        }
+    }
+    // 停机留痕（§7.6 shutdown 事件，M4.7 全枚举接入）：直写 DB 保确定性，
+    // 随后给 audit writer 一个短排空窗（残量尽力落库；kill -9 不在承诺面）。
+    let mut se = AuditEvent::new(
+        now_ms(),
+        uuid::Uuid::now_v7().to_string(),
+        EventType::Shutdown,
+        ResultKind::Success,
     );
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .context("面板监听异常退出")?;
+    se.reason = Some("graceful_shutdown".into());
+    se.severity = crate::audit::Severity::Low;
+    let db2 = db.clone();
+    let _ = db2
+        .send(move |conn| {
+            crate::audit::insert_sync(conn, &se)?;
+            Ok(())
+        })
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     Ok(())
 }
 
@@ -546,6 +779,22 @@ impl TestStack {
             proxy: None,
             run_mode: "engine",
             panel_tls_enabled: false,
+            panel_tls_active: false,
+            #[cfg(feature = "v2")]
+            fee: None,
+            #[cfg(feature = "platform")]
+            platform: None,
+            #[cfg(feature = "platform")]
+            auto: None,
+            #[cfg(feature = "v2")]
+            bridge: None,
+            totp_vault: Some(Arc::new(
+                crate::security::totp::TotpVault::from_b64(&base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    [5u8; 32],
+                ))
+                .unwrap(),
+            )),
         };
         Ok(Self {
             state,
@@ -553,6 +802,98 @@ impl TestStack {
             audit: audit_handle,
             clock,
         })
+    }
+
+    /// M2 测试装配：给栈挂上 fee 句柄（T6/T7/T19；`platform_base_url=None` 或
+    /// 测试注入的 stub URL；不 spawn 拉取 loop——测试手动驱动 poll/tick）。
+    #[cfg(feature = "v2")]
+    pub async fn attach_fee(
+        &mut self,
+        runtime: crate::fee::FeeRuntimeConfig,
+    ) -> anyhow::Result<std::sync::Arc<crate::fee::FeeAccess>> {
+        let access = crate::fee::FeeAccess::new(
+            self.db.clone(),
+            self.audit.clone(),
+            self.state.stats.clone(),
+            self.clock.clone() as std::sync::Arc<dyn crate::security::Clock>,
+            runtime,
+            crate::proxy::connection::pool_client_config(None)?,
+            format!("test-{}", &uuid::Uuid::now_v7().simple().to_string()[..8]),
+        );
+        access.bootstrap_load().await;
+        self.state.fee = Some(access.clone());
+        Ok(access)
+    }
+
+    /// M4.5 测试装配：挂上桥运行态（虚拟时钟 + 本机 TLS 根库；不自动
+    /// start——测试自备假上游后手动 `rt.start()`）。
+    #[cfg(feature = "v2")]
+    pub fn attach_bridge(
+        &mut self,
+        data_dir: &std::path::Path,
+        cfg: crate::bridge::BridgeConfig,
+    ) -> anyhow::Result<std::sync::Arc<crate::bridge::BridgeRuntime>> {
+        let rt = crate::bridge::BridgeRuntime::new(
+            data_dir.to_path_buf(),
+            cfg,
+            self.clock.clone() as std::sync::Arc<dyn crate::security::Clock>,
+            crate::proxy::connection::pool_client_config(None)?,
+        );
+        self.state.bridge = Some(rt.clone());
+        Ok(rt)
+    }
+
+    /// M4 测试装配：挂上平台运营面（fee_config.json 落 data_dir；
+    /// seed=Some ⇒ 固定签名钥，测试可自 pin 公钥）。
+    #[cfg(feature = "platform")]
+    pub async fn attach_platform(
+        &mut self,
+        data_dir: &std::path::Path,
+        seed: Option<&str>,
+    ) -> anyhow::Result<std::sync::Arc<crate::platform::PlatformRuntime>> {
+        let rt = crate::platform::PlatformRuntime::for_test(
+            data_dir.to_path_buf(),
+            self.db.clone(),
+            self.audit.clone(),
+            self.clock.clone() as std::sync::Arc<dyn crate::security::Clock>,
+            seed,
+        )
+        .await?;
+        self.state.platform = Some(rt.clone());
+        self.state.run_mode = "platform";
+        Ok(rt)
+    }
+
+    /// M4.4 测试装配：挂上 auto 运行态（**不**自动 start 任何监听器、不播种
+    /// proxy.toml 段——测试经 API/DB 显式建行+start；探测循环节省=不 spawn，
+    /// 打分/冷却由会话路径驱动。ws keepalive/drain 用可注入小参加速测试）。
+    #[cfg(feature = "platform")]
+    pub fn attach_auto(
+        &mut self,
+        tuning: crate::auto::AutoTuning,
+    ) -> std::sync::Arc<crate::auto::AutoRuntime> {
+        let tls_client =
+            crate::proxy::connection::pool_client_config(None).expect("tls client config");
+        let deps = std::sync::Arc::new(crate::proxy::ProxyDeps {
+            db: self.db.clone(),
+            audit: self.audit.clone(),
+            stats: self.state.stats.clone(),
+            tls_client,
+            cfg: std::sync::Arc::new(crate::config::proxy_toml::ProxySection {
+                handshake_timeout_secs: 5,
+                ..Default::default()
+            }),
+            fee: self.state.fee.clone(),
+            notify: crate::notify::NotifyHandle::disabled(),
+        });
+        let rt = crate::auto::AutoRuntime::new(
+            deps,
+            self.clock.clone() as std::sync::Arc<dyn crate::security::Clock>,
+            tuning,
+            self.state.platform.clone(),
+        );
+        self.state.auto = Some(rt.clone());
+        rt
     }
 
     /// M2 测试装配：给栈挂上代理 supervisor（e2e/failover/守恒测试入口）。
@@ -570,6 +911,10 @@ impl TestStack {
             stats: self.state.stats.clone(),
             tls_client,
             cfg: Arc::new(section),
+            // 测试若先 attach_fee（T6/T16），代理平面复用同一 fee 句柄。
+            #[cfg(feature = "v2")]
+            fee: self.state.fee.clone(),
+            notify: crate::notify::NotifyHandle::disabled(),
         });
         let sup = crate::proxy::server::ProxySupervisor::new(deps);
         self.state.proxy = Some(sup.clone());

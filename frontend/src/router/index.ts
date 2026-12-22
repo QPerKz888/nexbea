@@ -52,6 +52,18 @@ const routes: RouteRecordRaw[] = [
         meta: { titleKey: 'nav.platform', needsPlatform: true },
       },
       {
+        path: 'security',
+        name: 'security',
+        component: () => import('@/views/SecurityView.vue'),
+        meta: { titleKey: 'nav.security' },
+      },
+      {
+        path: 'bridge',
+        name: 'bridge',
+        component: () => import('@/views/BridgeView.vue'),
+        meta: { titleKey: 'nav.bridge', needsBridge: true },
+      },
+      {
         path: 'audit',
         name: 'audit',
         component: () => import('@/views/AuditView.vue'),
@@ -96,6 +108,9 @@ router.beforeEach(async (to) => {
 
   // 平台面路由：非 platform 构建不进（菜单同步隐藏——「v1/v2 构建路由表无
   // platform 路径」的 M3.5 验收由“动态注册”替代实现：见下行动态挂载）
+  if (to.meta.needsBridge && meta.info?.mode !== 'bridge') {
+    return { path: '/system/index/chartcard' }
+  }
   if (to.meta.needsPlatform && !meta.platformVisible) {
     return { path: '/system/index/chartcard' }
   }

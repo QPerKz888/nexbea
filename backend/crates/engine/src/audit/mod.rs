@@ -5,6 +5,7 @@
 
 pub mod diff;
 pub mod export;
+pub mod purge;
 
 use anyhow::Result;
 use rusqlite::Connection;
