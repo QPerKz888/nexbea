@@ -39,30 +39,43 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/PortInsideView.vue'),
         meta: { titleKey: 'nav.portinside' },
       },
-      {
-        path: 'auto',
-        name: 'auto',
-        component: () => import('@/views/AutoChannelsView.vue'),
-        meta: { titleKey: 'nav.auto', needsPlatform: true },
-      },
-      {
-        path: 'platform',
-        name: 'platform',
-        component: () => import('@/views/PlatformView.vue'),
-        meta: { titleKey: 'nav.platform', needsPlatform: true },
-      },
+      // 轨道裁剪（安全审查①/规格 M3.5）：__NEXBEA_TRACK__ 为 vite define 编译期
+      // 常量 ⇒ v1/v2 构建**路由表无 platform/auto 路径**、v1 亦无 bridge 路径，
+      // 且被禁视图的分块（PlatformView/AutoChannelsView/BridgeView-*.js）根本
+      // 不被 rollup 发出——xtask audit-v1 资产门对 dist-v1/dist-v2 grep 断言。
+      // 运行时 needsPlatform/needsBridge 守卫保留=纵深防御（旗标缺位=回总览）。
+      ...(__NEXBEA_TRACK__ === 'platform'
+        ? ([
+            {
+              path: 'auto',
+              name: 'auto',
+              component: () => import('@/views/AutoChannelsView.vue'),
+              meta: { titleKey: 'nav.auto', needsPlatform: true },
+            },
+            {
+              path: 'platform',
+              name: 'platform',
+              component: () => import('@/views/PlatformView.vue'),
+              meta: { titleKey: 'nav.platform', needsPlatform: true },
+            },
+          ] as RouteRecordRaw[])
+        : []),
       {
         path: 'security',
         name: 'security',
         component: () => import('@/views/SecurityView.vue'),
         meta: { titleKey: 'nav.security' },
       },
-      {
-        path: 'bridge',
-        name: 'bridge',
-        component: () => import('@/views/BridgeView.vue'),
-        meta: { titleKey: 'nav.bridge', needsBridge: true },
-      },
+      ...(__NEXBEA_TRACK__ === 'v1'
+        ? []
+        : ([
+            {
+              path: 'bridge',
+              name: 'bridge',
+              component: () => import('@/views/BridgeView.vue'),
+              meta: { titleKey: 'nav.bridge', needsBridge: true },
+            },
+          ] as RouteRecordRaw[])),
       {
         path: 'audit',
         name: 'audit',

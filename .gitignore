@@ -11,3 +11,5 @@ audit-v1-report.json
 frontend/node_modules/
 frontend/dist/*
 !frontend/dist/index.html
+frontend/dist-v1/*
+frontend/dist-v2/*

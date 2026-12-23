@@ -609,3 +609,137 @@ async fn jwt_renewal_header_when_near_expiry() {
     assert_eq!(r.status, 200);
     assert!(r.has_header("x-access-token"), "续期头必须出现");
 }
+
+// —————— 安全审查③：§8.3 lockout 面板双入口（查询/清除/推进；须当前口令） ——————
+
+#[tokio::test]
+async fn t8_12_panel_lockout_query_clear_and_permanent_via_password() {
+    let app = TestApp::new().await;
+    let uid = app.seed_admin("admin", "rightpass123").await;
+    // 制造首轮锁（5 败 ⇒ 423）
+    let statuses = fail_k(&app, "10.0.9.1", 5).await;
+    assert_eq!(statuses[4], 423, "预置：账号已自动锁");
+
+    let token = app.token_for(&uid, "admin", 0);
+
+    // ① 锁定查询：locked=true、permanent=false、remaining>0
+    let q = app
+        .get_authorized("/api/nexbea/security/lockout/admin", &token, "127.0.0.1")
+        .await;
+    assert_eq!(q.status, 200, "lockout 查询端点必须存在（§8.3）");
+    let jq = q.json();
+    assert_eq!(jq["locked"], json!(true));
+    assert_eq!(jq["permanent"], json!(false));
+    assert!(jq["remaining_secs"].as_i64().unwrap_or(0) >= 1, "{jq}");
+    // 大小写不敏感（find_by_username 语义）
+    assert_eq!(
+        app.get_authorized("/api/nexbea/security/lockout/ADMIN", &token, "127.0.0.1")
+            .await
+            .status,
+        200
+    );
+
+    // ② 清除缺口令 ⇒ 401，锁仍在
+    let nocli = app
+        .post_authorized(
+            "/api/nexbea/security/lockout/clear",
+            &json!({"username": "admin"}).to_string(),
+            &token,
+            "127.0.0.1",
+        )
+        .await;
+    assert_eq!(nocli.status, 401, "解锁必须当前口令复核");
+    assert_eq!(
+        app.admin_row("admin").await.locked_until_ms.map(|_| true),
+        Some(true)
+    );
+
+    // ③ 错误口令 ⇒ 401
+    let wrong = app
+        .post_authorized(
+            "/api/nexbea/security/lockout/clear",
+            &json!({"username": "admin", "password": "notmine123"}).to_string(),
+            &token,
+            "127.0.0.1",
+        )
+        .await;
+    assert_eq!(wrong.status, 401);
+
+    // ④ 正确口令 ⇒ 解锁 + 之后可登录 + 审计出现
+    let ok = app
+        .post_authorized(
+            "/api/nexbea/security/lockout/clear",
+            &json!({"username": "admin", "password": "rightpass123"}).to_string(),
+            &token,
+            "127.0.0.1",
+        )
+        .await;
+    assert_eq!(ok.status, 200, "面板口令解锁=§7.2/D17 双入口之一");
+    let u = app.admin_row("admin").await;
+    assert_eq!(u.locked_until_ms, None, "clear_lock 后无锁");
+    assert_eq!(u.failed_count, 0);
+    let jq2 = app
+        .get_authorized("/api/nexbea/security/lockout/admin", &token, "127.0.0.1")
+        .await
+        .json();
+    assert_eq!(jq2["locked"], json!(false));
+    app.flush_db().await;
+    assert!(app.audit_count("config_refresh").await >= 1, "解锁必须审计");
+    // 解锁后正确口令可直接登录（证明锁真的清掉）
+    let login = app
+        .post(
+            "/api/_/login",
+            &login_body("admin", "rightpass123", None),
+            "10.0.9.9",
+        )
+        .await;
+    assert_eq!(login.status, 200, "解锁后可登录");
+
+    // ⑤ 面板「锁定至重置」(permanent) 也走口令复核：缺口令 401
+    let lock_nocli = app
+        .post_authorized(
+            "/api/nexbea/security/lockout/lock",
+            &json!({"username": "admin"}).to_string(),
+            &token,
+            "127.0.0.1",
+        )
+        .await;
+    assert_eq!(lock_nocli.status, 401);
+    // 带口令 ⇒ 永久锁（permanent=true），且此后自动登录恒 423
+    let lock_ok = app
+        .post_authorized(
+            "/api/nexbea/security/lockout/lock",
+            &json!({"username": "admin", "password": "rightpass123"}).to_string(),
+            &token,
+            "127.0.0.1",
+        )
+        .await;
+    assert_eq!(lock_ok.status, 200);
+    let jq3 = app
+        .get_authorized("/api/nexbea/security/lockout/admin", &token, "127.0.0.1")
+        .await
+        .json();
+    assert_eq!(jq3["permanent"], json!(true), "面板锁定至重置=permanent");
+    let locked_login = app
+        .post(
+            "/api/_/login",
+            &login_body("admin", "rightpass123", None),
+            "10.0.9.10",
+        )
+        .await;
+    assert_eq!(
+        locked_login.status, 423,
+        "永久锁内即便口令正确也拒（须解锁）"
+    );
+    // 面板口令解锁 permanent 锁（自助恢复路径）
+    let clear2 = app
+        .post_authorized(
+            "/api/nexbea/security/lockout/clear",
+            &json!({"username": "admin", "password": "rightpass123"}).to_string(),
+            &token,
+            "127.0.0.1",
+        )
+        .await;
+    assert_eq!(clear2.status, 200);
+    assert_eq!(app.admin_row("admin").await.locked_until_ms, None);
+}

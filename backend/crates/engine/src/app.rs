@@ -154,7 +154,7 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
     for ev in cfg.audit_events() {
         let mut e = config_audit_event(&ev);
         e.ts_ms = now_ms();
-        audit_handle.emit(e);
+        audit_handle.emit(e).await;
     }
 
     // —— 3. 首启编排 ——
@@ -197,6 +197,7 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
                 poll_interval_ms: fs.poll_interval_secs.max(5) * 1000,
                 grace_ms: fs.offline_grace_secs as i64 * 1000,
                 pinned_pubkeys: fs.pinned_pubkeys.clone(),
+                report_token: fs.report_token.clone(),
             },
             None => crate::fee::FeeRuntimeConfig::default(),
         };
@@ -356,6 +357,8 @@ async fn run_async(cfg: LoadedConfig) -> Result<()> {
         changepw_gate: build_changepw_gate(clock.clone()),
         import_gate: build_import_gate(clock.clone()),
         clock,
+        logs: crate::web::logs::LogRing::global(),
+        data_dir: Arc::new(cfg.data_dir.clone()),
         login_allow_cidrs: Arc::new(cfg.proxy.security.allow_cidrs()?),
         global_captcha: Arc::new(Mutex::new(GlobalCaptchaGate::default())),
         idle_sessions: Arc::new(Mutex::new(Default::default())),
@@ -604,7 +607,7 @@ pub async fn bootstrap(db: &DbHandle, audit: &AuditHandle, cfg: &LoadedConfig) -
         e.actor_id = Some(id);
         e.actor_name = Some(username);
         e.reason = Some("first_boot_random_password_printed_once".into());
-        audit.emit(e);
+        audit.emit(e).await;
     }
 
     // (b) migration_notes 首启上抛（§6.2-V6：红色横幅数据源 + 审计一次）
@@ -621,7 +624,7 @@ pub async fn bootstrap(db: &DbHandle, audit: &AuditHandle, cfg: &LoadedConfig) -
             ResultKind::Success,
         );
         e.diff_after = Some(serde_json::json!({ "count": notes.len(), "details": notes.iter().map(|n| &n.detail).collect::<Vec<_>>() }).to_string());
-        audit.emit(e);
+        audit.emit(e).await;
         tracing::warn!(
             "从原版导入 {} 条历史费率行，已全部禁用；如需继续抽水请逐条确认启用（§6.2-V6）",
             notes.len()
@@ -642,7 +645,7 @@ pub async fn bootstrap(db: &DbHandle, audit: &AuditHandle, cfg: &LoadedConfig) -
         );
         e.target_type = Some("port-config".into());
         e.diff_after = Some(serde_json::json!({ "imported": report.imported, "skipped": report.skipped_port_conflict }).to_string());
-        audit.emit(e);
+        audit.emit(e).await;
         tracing::info!("端口配置导入: {} 行", report.imported);
     }
     if let Some(wallets) = &cfg.wallet_import {
@@ -668,7 +671,7 @@ pub async fn bootstrap(db: &DbHandle, audit: &AuditHandle, cfg: &LoadedConfig) -
         e.diff_after = Some(
             serde_json::json!({ "imported": count, "policy": "clamp+disable (V6)" }).to_string(),
         );
-        audit.emit(e);
+        audit.emit(e).await;
     }
 
     // (d) §6.2-V5 运行期裁决：protocol=3 端口不启动——status 置 0 + error 固定文案 +
@@ -703,7 +706,7 @@ pub async fn bootstrap(db: &DbHandle, audit: &AuditHandle, cfg: &LoadedConfig) -
         e.reason = Some(PROTOCOL3_ERROR.into());
         e.diff_after = Some(serde_json::json!({ "port": port, "protocol": 3 }).to_string());
         e.severity = crate::audit::Severity::Low;
-        audit.emit(e);
+        audit.emit(e).await;
     }
     Ok(())
 }
@@ -722,9 +725,13 @@ pub fn init_tracing() {
     let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "engine=info,nexbea=info,tower_http=info".into());
+    // §8.2 日志族数据源：与 stderr fmt 并列的有界环（面板 running/error/request
+    // log 端点的真实源）；环=进程级单例，AppState 经 LogRing::global() 同源读。
+    let (ring_layer, _ring) = crate::web::logs::RingLayer::new(crate::web::logs::LogRing::global());
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(fmt)
+        .with(ring_layer)
         .try_init();
 }
 
@@ -769,6 +776,9 @@ impl TestStack {
                 gate_clock.clone(),
             )),
             clock: gate_clock,
+            // 测试装配：独立空环（不挂全局 subscriber ⇒ 日志端点如实返回空尾）
+            logs: crate::web::logs::LogRing::new(),
+            data_dir: Arc::new(data_dir.to_path_buf()),
             login_allow_cidrs: Arc::new(Vec::new()),
             global_captcha: Arc::new(Mutex::new(GlobalCaptchaGate::default())),
             idle_sessions: Arc::new(Mutex::new(Default::default())),

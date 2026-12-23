@@ -7,7 +7,8 @@
 //!   仍恒 (30,0)、池端零 dev 账号 authorize）；
 //! - `fee_bps=0` ⇒ ShareRouter 永不构造（ctor 计数增量=0）+ 零台账；
 //! - 台账：会话收尾 auto_local 行（device=`auto:L1:{worker}`）；
-//! - `/fee/verify` 托管分支（D13-E2）：按监听器端口 + fee 钱包 + worker 命中；
+//! - `/fee/verify` 托管分支（D13-E2）：按监听器端口 + 矿工自身
+//!   `(wallet,worker)` 整串精确命中（F4 修复后与端口面同一语义）；
 //! - 多监听器互不串扰：币种/累加器/池各归各；跨币后缀无路由 ⇒ 如实拒。
 //!
 //! 全程 127.0.0.1（零外联）。
@@ -189,12 +190,12 @@ async fn hosting_fee_30bps_conserves_and_never_stacks_dev() {
     assert_eq!(*routed, c.routed_user as i64);
     assert_eq!(*accepted, c.accepted_user as i64);
 
-    // /fee/verify 托管分支（公开免 JWT；端口=监听器 bind）
+    // /fee/verify 托管分支（公开免 JWT；端口=监听器 bind）。
+    // F4（安全审查）修复后语义=与端口面同一精确匹配：矿工用**自己的**
+    // (wallet, worker) 查询——0xM1 + rig（store 键 auto:{id}×"0xM1.rig" 经
+    // split_username 剥段比对），**不再**要求钱包=监听器 fee 钱包。
     let r = app
-        .get(
-            &format!("/fee/verify?port=22041&wallet={FEE_WALLET}&worker=0xM1.rig"),
-            "127.0.0.9",
-        )
+        .get("/fee/verify?port=22041&wallet=0xM1&worker=rig", "127.0.0.9")
         .await;
     assert_eq!(r.status, 200, "托管自证: {}", r.body_str());
     let j = r.json();
@@ -204,14 +205,27 @@ async fn hosting_fee_30bps_conserves_and_never_stacks_dev() {
     assert_eq!(j["routed_user"], c.routed_user as i64);
     assert_eq!(j["accepted_user"], c.accepted_user as i64);
     assert_eq!(j["dev_effective_bps"], 0, "托管通道无开发费（明示方言）");
+    // 修复前的错误查询形态（钱包=fee 钱包+工人段=转发全串）⇒ 现在 404
+    let old_shape = app
+        .get(
+            &format!("/fee/verify?port=22041&wallet={FEE_WALLET}&worker=0xM1.rig"),
+            "127.0.0.9",
+        )
+        .await;
+    assert_eq!(old_shape.status, 404, "旧误配语义已废除");
     // 钱包不匹配 ⇒ 404 同构（存在性零泄露）
     let r2 = app
         .get(
-            "/fee/verify?port=22041&wallet=0xBogus&worker=0xM1.rig",
+            "/fee/verify?port=22041&wallet=0xBogus&worker=rig",
             "127.0.0.9",
         )
         .await;
     assert_eq!(r2.status, 404);
+    // 工人段部分前缀不得命中（整串匹配）
+    let r3 = app
+        .get("/fee/verify?port=22041&wallet=0xM1&worker=ri", "127.0.0.9")
+        .await;
+    assert_eq!(r3.status, 404);
 
     auto.stop_all().await;
 }

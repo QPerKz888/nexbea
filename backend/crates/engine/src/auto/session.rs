@@ -384,7 +384,7 @@ impl AutoSession {
                 .connect_candidates(&candidates, INIT_CONNECT_BUDGET)
                 .await;
             let Some(conn) = conn else {
-                self.audit_failover(None, false);
+                self.audit_failover(None, false).await;
                 self.close_all_dead().await;
                 return Err(());
             };
@@ -395,7 +395,7 @@ impl AutoSession {
                 self.mark_cur_dead().await;
                 // 首发写失败=死池；下一轮（候选内剔除已试，预算内）
                 if !self.reselect(&mut candidates).await {
-                    self.audit_failover(None, false);
+                    self.audit_failover(None, false).await;
                     self.close_all_dead().await;
                     return Err(());
                 }
@@ -442,7 +442,7 @@ impl AutoSession {
                 Hs::Wait | Hs::Dead => {
                     self.mark_cur_dead().await;
                     if !self.reselect(&mut candidates).await {
-                        self.audit_failover(None, false);
+                        self.audit_failover(None, false).await;
                         self.close_all_dead().await;
                         return Err(());
                     }
@@ -736,14 +736,16 @@ impl AutoSession {
             crate::fee::channel::PauseTransition::Entered { reason } => (true, reason),
             crate::fee::channel::PauseTransition::Exited => (false, "resumed"),
         };
-        access.note_channel_pause(
-            &self.store_id(),
-            &fee.ctx.user_fee_username,
-            fee.ctx.user_bps,
-            0,
-            entered,
-            reason,
-        );
+        access
+            .note_channel_pause(
+                &self.store_id(),
+                &fee.ctx.user_fee_username,
+                fee.ctx.user_bps,
+                0,
+                entered,
+                reason,
+            )
+            .await;
     }
 
     /// §3.3 路由决策 + 注 2 换身份不改 job + 回执映射（user 档单通道）。
@@ -842,6 +844,7 @@ impl AutoSession {
     }
 
     /// 注 5 归属嗅探（窗口内 diff/extranonce 归 fee 域吞帧）。
+    /// F5：raise 形状被吞帧 ⇒ 观测上报（与端口面 worker 同方言）。
     async fn fee_sniff_pool_frame(&mut self, msg: &Msg) -> bool {
         let Some(mut fee) = self.fee.take() else {
             return false;
@@ -849,10 +852,14 @@ impl AutoSession {
         let in_window = fee.chan.awaiting_fee_diff;
         let mut swallowed = false;
         let mut miner_diff: Option<f64> = None;
+        let mut swallowed_d: Option<f64> = None;
         if let Some(d) = msg.set_difficulty() {
             match fee.chan.on_set_difficulty(d, in_window) {
                 Some(dm) => miner_diff = Some(dm),
-                None => swallowed = true,
+                None => {
+                    swallowed = true;
+                    swallowed_d = Some(d);
+                }
             }
         } else if msg.method() == Some("mining.set_extranonce") {
             swallowed = !fee.chan.on_set_extranonce(in_window);
@@ -861,6 +868,16 @@ impl AutoSession {
         } else {
             self.fee = Some(fee);
             return false;
+        }
+        if fee.chan.swallowed_raise {
+            fee.chan.swallowed_raise = false;
+            if let (Some(access), Some(d)) = (self.rt.deps.fee.clone(), swallowed_d) {
+                access.note_diff_swallow_suspect(
+                    &format!("auto:{}", self.def.id),
+                    &fee.ctx.user_fee_username,
+                    d,
+                );
+            }
         }
         self.fee_pause_transition(&mut fee).await;
         self.fee = Some(fee);
@@ -1173,6 +1190,24 @@ impl AutoSession {
         self.forward_pending.clear();
         self.proxy_pending.clear();
         self.replaying = false;
+        // 守恒红线（安全审查②，与 proxy/worker.rs 同方言）：重放队列中仍在的
+        // submit 帧——原始 id 版已登记 forward_pending、路由帧（内部 id）已入
+        // fee.routed——上方 flush_pending_submits_lost/fee_flush_lost 已逐条发出
+        // 唯一一次诚实丢失回执并清映射。二次故障切换若再重发 = 矿工先收 lost
+        // 回执后又见同一 submit 的池响应，且 routed 已计 routed_rejected 而池
+        // 可能实际入账（披露对账两列失真）。丢弃 submit 帧；auto 重放不向矿工
+        // 改写补发 sub/auth 回执（原 ack 已在握手期送达），这些透传帧保留重发。
+        let dropped_before = self.replay_queue.len();
+        self.replay_queue.retain(
+            |f| !matches!(Msg::parse(f.clone()), Ok(m) if m.method() == Some("mining.submit")),
+        );
+        if dropped_before != self.replay_queue.len() {
+            tracing::debug!(
+                "auto[{}]: dropped {} settled (already loss-acked) frames from replay queue",
+                self.def.id,
+                dropped_before - self.replay_queue.len()
+            );
+        }
         if let Some(w) = &self.worker {
             w.dc.fetch_add(1, Ordering::Relaxed);
         }
@@ -1192,7 +1227,7 @@ impl AutoSession {
                 self.replay_started = Instant::now();
                 if self.send_handshake_replay_quiet().await {
                     self.rt.counters.failovers.fetch_add(1, Ordering::Relaxed);
-                    self.audit_failover(old.as_deref(), true);
+                    self.audit_failover(old.as_deref(), true).await;
                     return true;
                 }
                 self.up = None;
@@ -1202,7 +1237,7 @@ impl AutoSession {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.audit_failover(old.as_deref(), false);
+        self.audit_failover(old.as_deref(), false).await;
         self.close_all_dead().await;
         false
     }
@@ -1236,7 +1271,7 @@ impl AutoSession {
         self.state = SessionState::Closing;
     }
 
-    fn audit_failover(&self, old_pool: Option<&str>, switched: bool) {
+    async fn audit_failover(&self, old_pool: Option<&str>, switched: bool) {
         let mut e = AuditEvent::new(
             self.now_ms(),
             uuid::Uuid::now_v7().to_string(),
@@ -1260,7 +1295,7 @@ impl AutoSession {
             switched
         ));
         e.severity = Severity::High;
-        self.rt.deps.audit.emit(e);
+        self.rt.deps.audit.emit(e).await;
     }
 
     async fn flush_pending_submits_lost(&mut self) {
@@ -1291,11 +1326,13 @@ impl AutoSession {
             let frame = error_reply(Some(id), 24, "authorize denied", "invalid username");
             let _ = self.write_down(&frame).await;
         }
-        // §7.5「非法 authorize 20/10min ⇒ 软封」同闸（端口维=监听器端口）
+        // §7.5/#20「非法 authorize 20/10min ⇒ 软封 15min」同闸（端口维=监听器
+        // 端口；检测窗与封禁时长解耦=安全审查修复）
         let ip = self.peer.to_string();
         let port = self.spec.port as i32;
         let now = self.now_ms();
-        let window_ms = self.rt.deps.cfg.softban_secs;
+        let window_ms = self.rt.deps.cfg.softban_window_ms;
+        let ban_ms = self.rt.deps.cfg.authorize_invalid_ban_ms;
         let db = self.rt.deps.db.clone();
         let audit = self.rt.deps.audit.clone();
         let iid = uuid::Uuid::now_v7().to_string();
@@ -1304,7 +1341,7 @@ impl AutoSession {
             let hit = db
                 .send(move |conn: &mut rusqlite::Connection| {
                     crate::db::query::bans::note_authorize_invalid(
-                        conn, &ip, port, now, window_ms, 20i64,
+                        conn, &ip, port, now, window_ms, ban_ms, 20i64,
                     )
                 })
                 .await
@@ -1313,9 +1350,13 @@ impl AutoSession {
                 guards.softban.fetch_add(1, Ordering::Relaxed);
                 let mut e =
                     AuditEvent::new(now, iid, EventType::AuthorizeInvalidBan, ResultKind::Denied);
-                e.reason = Some("auto: authorize_invalid x20/10min -> softban".into());
+                e.reason = Some(format!(
+                    "auto: authorize_invalid x20/{}min -> softban {}min",
+                    window_ms / 60_000,
+                    ban_ms / 60_000
+                ));
                 e.severity = Severity::Medium;
-                audit.emit(e);
+                audit.emit(e).await;
             }
         });
     }

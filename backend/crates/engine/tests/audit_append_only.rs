@@ -20,7 +20,7 @@ async fn audit_rows_land_and_update_delete_are_blocked() {
         EventType::LoginSuccess,
         ResultKind::Success,
     );
-    app.state.audit.emit(e);
+    app.state.audit.emit(e).await;
     app.wait_for_audit_count("login_success", 1).await;
 
     // UPDATE / DELETE 必须被触发器中止
@@ -87,7 +87,7 @@ async fn diff_is_stored_redacted() {
         ResultKind::Success,
     );
     e.diff_after = Some(diff);
-    app.state.audit.emit(e);
+    app.state.audit.emit(e).await;
     app.wait_for_audit_count("wallet_update", 1).await;
 
     let stored = app

@@ -154,10 +154,20 @@ pub struct ProxySection {
     /// 池侧 TLS 追加根证书 PEM 路径（内网自签池；**无跳过验证开关**）。
     #[serde(default)]
     pub tls_ca_pem: Option<String>,
-    /// 软封时长（s）：authorize 非法 20 次/10min ⇒ 软封（§7.5=600s 窗口口径）。
-    #[serde(default = "default_softban_secs")]
-    pub softban_secs: i64,
-    /// 握手洪泛封禁时长（s）（§7.5 flood_ban）。
+    /// authorize 非法计数**检测窗**（毫秒；规格 #20=10min）。旧字段名
+    /// `softban_secs` 系误标（值一直是毫秒）——安全审查修复：更名消歧义，
+    /// 旧 TOML 键经 serde alias 兼容读取。
+    #[serde(
+        default = "default_softban_window_ms",
+        alias = "softban_secs",
+        rename = "softban_window_ms"
+    )]
+    pub softban_window_ms: i64,
+    /// authorize 非法软封**封禁时长**（毫秒；规格 #20=15min，与检测窗解耦——
+    /// 此前二者共用一个值，封禁被配成 10min）。
+    #[serde(default = "default_authorize_ban_ms")]
+    pub authorize_invalid_ban_ms: i64,
+    /// 握手洪泛封禁时长（**毫秒**——字段名历史遗留，值语义=ms；§7.5 flood_ban）。
     #[serde(default = "default_floodban_secs")]
     pub flood_ban_secs: i64,
 }
@@ -177,8 +187,12 @@ fn default_accept_per_sec() -> u32 {
 fn default_accept_burst() -> u32 {
     8
 }
-fn default_softban_secs() -> i64 {
+fn default_softban_window_ms() -> i64 {
     10 * 60 * 1000
+}
+/// 规格参数表 #20：非法 authorize 软封 15min（封禁时长与检测窗解耦）。
+fn default_authorize_ban_ms() -> i64 {
+    15 * 60 * 1000
 }
 fn default_floodban_secs() -> i64 {
     10 * 60 * 1000
@@ -196,7 +210,8 @@ impl Default for ProxySection {
             accept_per_sec: default_accept_per_sec(),
             accept_burst: default_accept_burst(),
             tls_ca_pem: None,
-            softban_secs: default_softban_secs(),
+            softban_window_ms: default_softban_window_ms(),
+            authorize_invalid_ban_ms: default_authorize_ban_ms(),
             flood_ban_secs: default_floodban_secs(),
         }
     }
@@ -228,6 +243,10 @@ pub struct FeeSection {
     pub offline_grace_secs: u64,
     #[serde(default)]
     pub pinned_pubkeys: Vec<String>,
+    /// §4.7 注册制 report_token（platform 面板签发、绑定实例哈希；
+    /// F6=fee-report 上报基础准入，防灌数据）。
+    #[serde(default)]
+    pub report_token: Option<String>,
 }
 #[cfg(any(feature = "v2", feature = "platform"))]
 fn default_poll() -> u64 {

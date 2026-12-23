@@ -111,10 +111,19 @@ pub enum EventType {
     FeeRateClamped,
     #[cfg(any(feature = "v2", feature = "platform"))]
     FeeChannelDiffMismatch,
+    /// F5（安全审查）：难度归属启发式窗内吞下「d>d_miner 的 set_difficulty」
+    /// ⇒ 疑似矿工域 retarget 被吞（份额可能被池批量拒）=有界误判面观测事件；
+    /// 与 `fee_channel_diff_mismatch`（路由暂停转移）语义分离，各计各的。
+    #[cfg(any(feature = "v2", feature = "platform"))]
+    FeeDiffSwallowSuspect,
     #[cfg(feature = "platform")]
     FeeConfigPublish,
     #[cfg(feature = "platform")]
     FeeConfigRollback,
+    /// §4.7 report_token 签发/吊销（F6；准入凭据生命周期=critical 相邻面，
+    /// 按收益敏感 high 归档）
+    #[cfg(feature = "platform")]
+    ReportTokenChange,
     // —— auto 域（platform） ——
     #[cfg(feature = "platform")]
     AutoListenerCreate,
@@ -189,10 +198,14 @@ impl EventType {
             FeeRateClamped => "fee_rate_clamped",
             #[cfg(any(feature = "v2", feature = "platform"))]
             FeeChannelDiffMismatch => "fee_channel_diff_mismatch",
+            #[cfg(any(feature = "v2", feature = "platform"))]
+            FeeDiffSwallowSuspect => "fee_diff_swallow_suspect",
             #[cfg(feature = "platform")]
             FeeConfigPublish => "fee_config_publish",
             #[cfg(feature = "platform")]
             FeeConfigRollback => "fee_config_rollback",
+            #[cfg(feature = "platform")]
+            ReportTokenChange => "report_token_change",
             #[cfg(feature = "platform")]
             AutoListenerCreate => "auto_listener_create",
             #[cfg(feature = "platform")]
@@ -227,10 +240,13 @@ impl EventType {
             | FeeConfigSigInvalid
             | FeeRepay
             | FeeRateClamped
-            | FeeChannelDiffMismatch => Severity::High,
+            | FeeChannelDiffMismatch
+            | FeeDiffSwallowSuspect => Severity::High,
             #[cfg(feature = "platform")]
-            FeeConfigPublish | FeeConfigRollback | AutoListenerCreate | AutoListenerUpdate
-            | AutoListenerStart | AutoListenerStop | AutoFailover => Severity::High,
+            FeeConfigPublish | FeeConfigRollback | ReportTokenChange | AutoListenerCreate
+            | AutoListenerUpdate | AutoListenerStart | AutoListenerStop | AutoFailover => {
+                Severity::High
+            }
             // CLI 重置 / 清日志（critical）
             CliResetPassword | AuditPurge => Severity::Critical,
             // 配置变更 / 会话安全事件（medium）
@@ -310,26 +326,62 @@ impl AuditEvent {
     }
 }
 
-/// 审计句柄（§1.5 三句柄之一）：mpsc → 单写落库任务。
+/// 审计通道容量（§1.1：bounded mpsc(8192)——unbounded 在登录海/握手闸事件
+/// 洪峰 + DB 单写者落后时构成内存放大面=安全审查修复）。
+pub const AUDIT_CHANNEL_CAP: usize = 8192;
+
+/// 审计句柄（§1.5 三句柄之一）：bounded mpsc → 单写落库任务。
 #[derive(Clone)]
 pub struct AuditHandle {
-    tx: tokio::sync::mpsc::UnboundedSender<AuditEvent>,
+    tx: tokio::sync::mpsc::Sender<AuditEvent>,
 }
 
 impl AuditHandle {
-    pub fn emit(&self, e: AuditEvent) {
-        // 审计通道断开 = 进程收尾期，事件丢弃但记 warn（不能因审计反压拖死请求面）。
-        if self.tx.send(e).is_err() {
-            tracing::warn!("audit 通道已关闭，事件被丢弃");
+    /// 投递审计事件（§1.1 溢出策略）：
+    /// - 常规：`try_send` 入队，零等待；
+    /// - 通道满：high/critical ⇒ `send().await` **backpressure**（事件不丢，
+    ///   生产者被减速——审计是收益敏感变更的唯一追溯源，宁慢勿丢）；
+    ///   low/medium ⇒ 降级 stderr（保请求面可用性；行内不落 diff 全文，
+    ///   medium 属「配置变更」档，spec §1.1 仅点名 high/critical 反压）。
+    pub async fn emit(&self, e: AuditEvent) {
+        let evt = match self.tx.try_send(e) {
+            Ok(()) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(evt)) => {
+                // 通道断开=进程收尾期：降级 stderr（不能因审计反压拖死退出）。
+                degrade_to_stderr(&evt, "channel-closed");
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(evt)) => evt,
+        };
+        if matches!(evt.severity, Severity::High | Severity::Critical) {
+            if self.tx.send(evt).await.is_err() {
+                tracing::warn!("audit 通道已关闭，high/critical 事件被丢弃");
+            }
+        } else {
+            degrade_to_stderr(&evt, "channel-full");
         }
     }
 }
 
+/// 溢出/关闭降级：单行 stderr 摘要（不含 diff 全文；运维在 stdout/日志侧
+/// 可见=§1.1「low 事件降级 stderr」）。
+fn degrade_to_stderr(e: &AuditEvent, why: &str) {
+    eprintln!(
+        "audit-degraded[{why}] ts={} severity={} event={} result={} actor={:?} ip={:?} target={:?}/{:?} reason={:?}",
+        e.ts_ms,
+        e.severity.as_str(),
+        e.event_type.as_str(),
+        e.result.as_str(),
+        e.actor_name,
+        e.source_ip,
+        e.target_type,
+        e.target_id,
+        e.reason,
+    );
+}
+
 /// 启动审计写任务（落库走 DB 单写者句柄，保证同连接串行）。
-pub fn spawn_writer(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<AuditEvent>,
-    db: crate::db::DbHandle,
-) {
+pub fn spawn_writer(mut rx: tokio::sync::mpsc::Receiver<AuditEvent>, db: crate::db::DbHandle) {
     tokio::spawn(async move {
         while let Some(e) = rx.recv().await {
             if let Err(err) = db
@@ -343,11 +395,8 @@ pub fn spawn_writer(
     });
 }
 
-pub fn channel() -> (
-    AuditHandle,
-    tokio::sync::mpsc::UnboundedReceiver<AuditEvent>,
-) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+pub fn channel() -> (AuditHandle, tokio::sync::mpsc::Receiver<AuditEvent>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(AUDIT_CHANNEL_CAP);
     (AuditHandle { tx }, rx)
 }
 
@@ -359,6 +408,59 @@ pub fn insert_sync(conn: &mut Connection, e: &AuditEvent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §1.1 溢出策略钉（F7）：满时 low 降级 stderr 即时返回、high/critical
+    /// backpressure 等待消费端腾位；容量=bounded 8192（非 unbounded）。
+    #[tokio::test]
+    async fn bounded_channel_degrades_low_and_backpressures_high() {
+        use std::time::Duration;
+        let (h, mut rx) = channel();
+        let mut filled = 0usize;
+        loop {
+            let e = AuditEvent::new(
+                filled as i64,
+                "fill",
+                EventType::LoginSuccess,
+                ResultKind::Success,
+            );
+            if h.tx.try_send(e).is_err() {
+                break;
+            }
+            filled += 1;
+        }
+        assert_eq!(filled, AUDIT_CHANNEL_CAP, "通道容量恒=8192（有界）");
+        // low ⇒ Full ⇒ 降级 stderr：不阻塞（50ms 内必然返回）
+        let low = AuditEvent::new(0, "l", EventType::LoginSuccess, ResultKind::Success);
+        assert_eq!(low.severity, Severity::Low);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), h.emit(low))
+                .await
+                .is_ok(),
+            "low 溢出=降级即时返回，不反压请求面"
+        );
+        // high ⇒ Full ⇒ backpressure：消费者不动=不返回
+        let hi = AuditEvent::new(0, "h", EventType::WalletUpdate, ResultKind::Success);
+        assert_eq!(hi.severity, Severity::High);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), h.emit(hi))
+                .await
+                .is_err(),
+            "high/critical 溢出必须反压（事件不丢）"
+        );
+        // 消费端腾出一位 ⇒ high 送达
+        rx.recv().await.expect("有事件");
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            h.emit(AuditEvent::new(
+                1,
+                "h2",
+                EventType::WalletUpdate,
+                ResultKind::Success,
+            )),
+        )
+        .await
+        .expect("腾位后 high 立即入队");
+    }
 
     #[test]
     fn severity_default_mapping() {

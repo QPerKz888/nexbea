@@ -157,7 +157,7 @@ pub async fn web_tls_set(
     e.target_type = Some("panel_tls".into());
     e.diff_after = Some(json!({"web_tls": want}).to_string());
     e.severity = crate::audit::Severity::Medium;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({
         "ok": true,
         "enabled": want,
@@ -222,7 +222,7 @@ pub async fn cert_upload(
     e.target_id = Some(name.clone());
     e.diff_after = Some(json!({"action": "upsert", "fingerprint": fp}).to_string());
     e.severity = crate::audit::Severity::Medium;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({"ok": true, "name": name, "fingerprint": fp})))
 }
 
@@ -263,7 +263,7 @@ pub async fn cert_delete(
     e.target_id = Some(name.clone());
     e.diff_after = Some(json!({"action": "delete"}).to_string());
     e.severity = crate::audit::Severity::Medium;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({"ok": true})))
 }
 

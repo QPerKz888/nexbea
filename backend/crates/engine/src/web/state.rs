@@ -26,6 +26,12 @@ pub struct AppState {
     /// 参数表 #14：配置导入每 IP 5/min。
     pub import_gate: Arc<dyn RateGate>,
     pub clock: Arc<dyn Clock>,
+    /// §8.2 日志族数据源：进程日志环形缓冲（web/logs.rs；全构建）。
+    /// run=挂接全局 tracing subscriber；测试装配=空环（端点如实返回空尾）。
+    pub logs: Arc<crate::web::logs::LogRing>,
+    /// 数据目录（run/TestStack 装配解析；`POST /api/config/refresh`
+    /// 只重读本目录下的本机文件，§8.2 零远端语义）。
+    pub data_dir: Arc<std::path::PathBuf>,
     /// §7.2-④ 登录来源白名单（空=不限）。
     pub login_allow_cidrs: Arc<Vec<ipnet::IpNet>>,
     /// 参数表 #23：全局验证码升级门（滑窗在内存，跨重启无态=可接受：

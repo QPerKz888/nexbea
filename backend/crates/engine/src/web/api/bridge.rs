@@ -85,7 +85,7 @@ async fn map_put(
             .to_string(),
     );
     e.severity = crate::audit::Severity::High;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({
         "ok": true,
         "listening": addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),

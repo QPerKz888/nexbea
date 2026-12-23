@@ -133,12 +133,73 @@ export interface SysInfo {
   ports: Record<string, unknown>
 }
 
-/** `GET /api/nexbea/fee/disclosure`（§3.6；M1/M3=v2 stub 形态，M4.1 实装聚合） */
+/** 抽水钱包引用（后端 fee/disclosure.rs：fee_wallet=对象，中段打码+全量） */
+export interface FeeWalletRef {
+  masked: string
+  full: string
+  wallet_id: string
+}
+
+/** 端口生效开发费（§3.6 要素 2/3/4；F2 修复：与此前误读的 `dev_fee_bps`
+ * 扁平 stub 不同，后端实际输出嵌套 `dev_fee.*`） */
+export interface DisclosureDevFee {
+  active: boolean
+  triggered: boolean
+  not_triggered_reason: string | null
+  effective_bps: number
+  requested_bps: number
+  clamped: boolean
+  state: string
+  source: string
+  version: number
+  fetched_at_ms: number
+  grace_remaining_ms: number
+  platform_wallet: { masked: string; full: string } | null
+  worker_suffix: string
+}
+
+/** 每端口披露行（§3.6 缺一不可六要素的端口维） */
+export interface DisclosurePort {
+  server_id: string
+  port: number
+  currency: string | null
+  user_fee_bps: number
+  fee_wallet: FeeWalletRef | null
+  multiple_fee_rows: number
+  dev_fee: DisclosureDevFee
+  routed_user: number
+  routed_dev: number
+  routed_accepted: number
+  verify_url_example: string
+}
+
+export interface DisclosureCoinState {
+  coin: string
+  state: string
+  source: string
+  fee_bps: number
+  effective_bps: number
+  version: number
+  etag: string | null
+  wallet_masked: string | null
+  fetched_at_ms: number
+  grace_deadline_ms: number | null
+  grace_remaining_ms: number
+  last_error: string | null
+  repay_allowed: boolean
+}
+
+/** `GET /api/nexbea/fee/disclosure`（§3.6；契约单点=后端
+ * `fee/disclosure.rs::disclosure_payload`，字段名逐一对齐，F2 修复） */
 export interface FeeDisclosure {
   build_feature: string
-  dev_fee_bps: number | null
-  ports: unknown[]
   instance: string
+  manual_dev_pause: boolean
+  coins: DisclosureCoinState[]
+  repay: { pending_units: number; approx_shares_at_10bps: number }
+  ports: DisclosurePort[]
+  unbanked: { paused_units: number; capped_units: number }
+  note: string
 }
 
 export interface AuditRow {

@@ -263,12 +263,26 @@ impl FeeHttpClient {
     }
 
     pub async fn post_json(&self, url: &str, body: &[u8]) -> Result<u16, String> {
+        self.post_json_h(url, body, &[]).await
+    }
+
+    /// 带额外请求头的 POST（F6：`/v1/fee-report` 的 `X-Report-Token` 准入头；
+    /// pending-coin 等其余面继续走无头 `post_json`）。
+    pub async fn post_json_h(
+        &self,
+        url: &str,
+        body: &[u8],
+        extra_headers: &[(&str, String)],
+    ) -> Result<u16, String> {
+        let mut headers: Vec<(&str, String)> =
+            vec![("content-type", "application/json".to_string())];
+        headers.extend(extra_headers.iter().map(|(k, v)| (*k, v.clone())));
         match tokio::time::timeout(
             std::time::Duration::from_secs(15),
             crate::fee::http::request(
                 url,
                 "POST",
-                &[("content-type", "application/json".to_string())],
+                &headers,
                 Some(body),
                 Some(self.tls.clone()),
                 self.connect_timeout,
@@ -468,7 +482,7 @@ pub async fn poll_coin(
         e.target_id = Some(coin.to_string());
         e.reason = err_text.clone();
         e.severity = Severity::High;
-        audit.emit(e);
+        audit.emit(e).await;
     } else if ev == EvKind::FetchFailed && changed_state {
         let mut e = AuditEvent::new(
             now,
@@ -479,7 +493,7 @@ pub async fn poll_coin(
         e.target_type = Some("fee-config".into());
         e.target_id = Some(coin.to_string());
         e.reason = err_text.clone();
-        audit.emit(e);
+        audit.emit(e).await;
     }
     if tr.entered_suspended {
         // 进入 Suspended：宽限超期停收（后续接受份额转入补缴队列）
@@ -492,7 +506,7 @@ pub async fn poll_coin(
         e.target_id = Some(coin.to_string());
         e.reason =
             Some("grace expired -> suspended (dev fee paused, accrual to repay queue)".into());
-        audit.emit(e);
+        audit.emit(e).await;
     }
     if (applied || changed_state)
         && matches!(ev, EvKind::FetchOk | EvKind::NotModified | EvKind::Unlisted)
@@ -515,7 +529,7 @@ pub async fn poll_coin(
                 "new_rate": snap.fee_bps, "new_addr": snap.wallet,
                 "new_version": snap.version, "source": snap.source(),
             })));
-            audit.emit(e);
+            audit.emit(e).await;
         }
     }
     PollSummary {

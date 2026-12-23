@@ -30,14 +30,14 @@ const inferenceError = ref<string | null>(null)
 onMounted(async () => {
   // 调度表（§5.3）
   try {
-    const { data } = await http.get<AutoRouteRow[]>(API.autoRoutes, { skipAuthRedirect: true })
+    const { data } = await http.get<AutoRouteRow[]>(API.autoRoutes!, { skipAuthRedirect: true })
     routes.value = Array.isArray(data) ? data : []
   } catch (e) {
     routesError.value = errText(e)
   }
   // 通道状态（§8.3 auto/status：会话数/币种分布/丢弃计数/握手拒绝计数）
   try {
-    const { data } = await http.get<Record<string, unknown>>(API.autoStatus, { skipAuthRedirect: true })
+    const { data } = await http.get<Record<string, unknown>>(API.autoStatus!, { skipAuthRedirect: true })
     status.value = data
   } catch {
     status.value = null

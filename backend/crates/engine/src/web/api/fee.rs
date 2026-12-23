@@ -60,6 +60,9 @@ pub async fn fee_config(State(st): State<AppState>) -> ApiResult<Json<serde_json
         "coins": coins,
         "repay_pending_units": pending,
         "verify_hits": fee.verify_hits(),
+        // 注 5 误归属观测（F5）：窗口吞下「> d_miner 的 set_difficulty 候选」
+        // 计数——矿工份额可能被池批量拒的启发式误判面，操作者可见
+        "diff_swallow_suspects": fee.diff_swallow_suspects(),
     })))
 }
 
@@ -203,14 +206,16 @@ pub async fn verify(
         }
         return ApiError::not_found().into_response();
     }
-    // 命中累加器（精确整串匹配）
+    // 命中累加器（精确整串匹配；计数=§8.3 近 24h 窗口值，基线时效见
+    // window_start_ms——安全审查 F3 修复：不再直出全生命周期累计）
     match fee.verify_hit(port, wallet, worker).await {
         Some(hit) => {
             fee.note_verify_hit(); // 只计数，不写审计（Logging_CS:188）
             let c = hit.counters;
             Json(json!({
                 "wallet": wallet, "worker": worker, "port": port,
-                "window_hours": 24, "triggered": true,
+                "window_hours": 24, "window_start_ms": hit.window_start_ms,
+                "triggered": true,
                 "routed_user": c.routed_user, "routed_dev": c.routed_dev,
                 "accepted_user": c.accepted_user, "accepted_dev": c.accepted_dev,
                 "rejected": c.routed_rejected,

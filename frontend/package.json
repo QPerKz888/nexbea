@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:v1": "vite build --mode v1",
+    "build:v2": "vite build --mode v2",
+    "build:all": "npm run build && npm run build:v1 && npm run build:v2",
     "type-check": "vue-tsc --noEmit",
     "preview": "vite preview"
   },

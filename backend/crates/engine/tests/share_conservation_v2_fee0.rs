@@ -53,6 +53,7 @@ async fn t4_v2_fee0_matrix_conservation_and_zero_ctor() {
             poll_interval_ms: 3_600_000,
             grace_ms: 604_800_000,
             pinned_pubkeys: vec![],
+            report_token: None,
         },
     )
     .await;

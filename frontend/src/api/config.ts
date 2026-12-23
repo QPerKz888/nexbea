@@ -5,7 +5,10 @@
  */
 
 export const API = {
-  // —— 认证（§8.2）——
+  // ————— 轨道裁剪（安全审查①/规格 M3.5）：__NEXBEA_TRACK__ 是 vite define
+  // 注入的**编译期字符串常量**，下列常量条件分支在构建期被 rollup/esbuild 折叠，
+  // 被禁分支的**路径字面量整体不进 bundle**（xtask audit-v1 资产门机械校验）。
+  // ————— 认证（§8.2）——
   login: '/api/_/login',
   logout: '/api/_/logout',
   changepassword: '/api/_/changepassword',
@@ -46,21 +49,37 @@ export const API = {
   // —— 面板 TLS（§8.2 保名；M4.8 前只读）——
   webTls: '/api/web/tls',
   webTlsSet: (flag: 0 | 1) => `/api/web/tls/${flag}`,
-  // —— fee（§8.3 fee 组；dev_fee_active 旗标为 true 才调用）——
-  feeDisclosure: '/api/nexbea/fee/disclosure',
-  // 矿工自证公开端点（D13-E2）：面板只生成可复制 URL，不由前端 fetch
-  feeVerify: '/fee/verify',
-  // —— 桥（§5.6/§8.3 bridge 组；mode=bridge 旗标才调用；实装=M4.5）——
-  bridgeStatus: '/api/nexbea/bridge/status',
-  bridgeMap: '/api/nexbea/bridge/map',
-  // —— auto（§8.3 auto 组；platform 旗标才调用；实装=M4.4）——
-  autoRoutes: '/api/nexbea/auto/routes',
-  autoStatus: '/api/nexbea/auto/status',
-  autoListeners: '/api/nexbea/auto/listeners',
-  // —— platform 管理面（§4.5；实装=M4.3，M3 只挂 UI 壳）——
-  platformFeeConfig: '/api/nexbea/platform/fee-config',
-  platformLedger: '/api/nexbea/platform/ledger',
-  platformPendingCoins: '/api/nexbea/platform/pending-coins',
+  // —— fee（§8.3 fee 组；dev_fee_active 旗标为 true 才调用；v1 轨道整块不进 bundle）——
+  ...(__NEXBEA_TRACK__ === 'v1'
+    ? {}
+    : {
+        feeDisclosure: '/api/nexbea/fee/disclosure',
+        // 矿工自证公开端点（D13-E2）：面板只生成可复制 URL，不由前端 fetch
+        feeVerify: '/fee/verify',
+      }),
+  // —— 桥（§5.6/§8.3 bridge 组；mode=bridge 旗标才调用；v1 轨道不进 bundle）——
+  ...(__NEXBEA_TRACK__ === 'v1'
+    ? {}
+    : {
+        bridgeStatus: '/api/nexbea/bridge/status',
+        bridgeMap: '/api/nexbea/bridge/map',
+      }),
+  // —— auto（§8.3 auto 组；仅 platform 轨道进 bundle）——
+  ...(__NEXBEA_TRACK__ === 'platform'
+    ? {
+        autoRoutes: '/api/nexbea/auto/routes',
+        autoStatus: '/api/nexbea/auto/status',
+        autoListeners: '/api/nexbea/auto/listeners',
+      }
+    : {}),
+  // —— platform 管理面（§4.5；仅 platform 轨道进 bundle）——
+  ...(__NEXBEA_TRACK__ === 'platform'
+    ? {
+        platformFeeConfig: '/api/nexbea/platform/fee-config',
+        platformLedger: '/api/nexbea/platform/ledger',
+        platformPendingCoins: '/api/nexbea/platform/pending-coins',
+      }
+    : {}),
   // —— 日志（伪终端数据源 §A5；实装=M4，面板如实展示缺口）——
   workerErrorLog: (id: string) => `/api/worker/${encodeURIComponent(id)}/error/log`,
   runningLog: '/api/running/log',

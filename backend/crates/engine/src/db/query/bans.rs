@@ -90,15 +90,19 @@ pub fn count_recent(
     Ok(n)
 }
 
-/// §7.5「authorize：非法 20/10min ⇒ 软封」：ip_buckets(V11) 违规计数窗
-/// （单写者线程内自增=无竞态）；到阈值 ⇒ 落 bans 行 + 清零计数。
+/// §7.5/#20「authorize：非法 20 次/10min ⇒ 软封 **15min**」：ip_buckets(V11)
+/// 违规计数窗（单写者线程内自增=无竞态）；到阈值 ⇒ 落 bans 行 + 清零计数。
+/// `window_ms`=检测窗；`ban_ms`=封禁时长——安全审查修复：二者解耦（修复前
+/// 「窗长即封长」，封禁被误配成 10min，规格 #20 要求 15min）。
 /// 返回 `true`=本次产生了**新**封禁行（调用方审计 authorize_invalid_ban）。
+#[allow(clippy::too_many_arguments)]
 pub fn note_authorize_invalid(
     conn: &mut Connection,
     ip: &str,
     port: i32,
     now_ms: i64,
     window_ms: i64,
+    ban_ms: i64,
     threshold: i64,
 ) -> Result<bool> {
     let prev: Option<(i64, i64)> = conn
@@ -119,9 +123,9 @@ pub fn note_authorize_invalid(
             "INSERT INTO ip_buckets (ip, captcha_required, fail_streak, handshake_violations, softban_until_ms, updated_at_ms)
              VALUES (?1, 0, 0, 0, ?2, ?3)
              ON CONFLICT(ip) DO UPDATE SET handshake_violations = 0, softban_until_ms = ?2, updated_at_ms = ?3",
-            params![ip, now_ms + window_ms, now_ms],
+            params![ip, now_ms + ban_ms, now_ms],
         )?;
-        let is_new = apply_ban(conn, ip, Some(port), "authorize_invalid", now_ms, window_ms)?;
+        let is_new = apply_ban(conn, ip, Some(port), "authorize_invalid", now_ms, ban_ms)?;
         return Ok(is_new);
     }
     conn.execute(
@@ -279,13 +283,22 @@ mod tests {
         let mut c = conn();
         // 19 次不触发
         for i in 1..20 {
-            assert!(
-                !note_authorize_invalid(&mut c, "3.3.3.3", 3333, i * 1000, 600_000, 20).unwrap()
-            );
+            assert!(!note_authorize_invalid(
+                &mut c,
+                "3.3.3.3",
+                3333,
+                i * 1000,
+                600_000,
+                900_000,
+                20
+            )
+            .unwrap());
         }
         assert_eq!(bucket_violations(&c, "3.3.3.3").unwrap(), 19);
         // 第 20 次 ⇒ 新封禁行
-        assert!(note_authorize_invalid(&mut c, "3.3.3.3", 3333, 20_000, 600_000, 20).unwrap());
+        assert!(
+            note_authorize_invalid(&mut c, "3.3.3.3", 3333, 20_000, 600_000, 900_000, 20).unwrap()
+        );
         assert_eq!(
             bucket_violations(&c, "3.3.3.3").unwrap(),
             0,
@@ -294,8 +307,28 @@ mod tests {
         assert!(active_ban_for(&c, "3.3.3.3", 3333, 21_000)
             .unwrap()
             .is_some());
+        // 规格 #20：封禁时长=15min，与 10min 检测窗解耦（F8 钉）——
+        // now=20s 触发 ⇒ 窗尾(620s)仍在封、封尾(919.999s)在封、920s+ 解封
+        assert!(
+            active_ban_for(&c, "3.3.3.3", 3333, 620_000)
+                .unwrap()
+                .is_some(),
+            "检测窗(10min)≠封禁时长(15min)：窗尾仍处封禁中"
+        );
+        assert!(active_ban_for(&c, "3.3.3.3", 3333, 919_000)
+            .unwrap()
+            .is_some());
+        assert!(
+            active_ban_for(&c, "3.3.3.3", 3333, 930_000)
+                .unwrap()
+                .is_none(),
+            "15min 封禁到期自动失效"
+        );
         // 窗口外的旧违规不复活（新窗从 1 起）
-        assert!(!note_authorize_invalid(&mut c, "3.3.3.3", 3333, 5_000_000, 600_000, 20).unwrap());
+        assert!(
+            !note_authorize_invalid(&mut c, "3.3.3.3", 3333, 5_000_000, 600_000, 900_000, 20)
+                .unwrap()
+        );
         assert_eq!(bucket_violations(&c, "3.3.3.3").unwrap(), 1);
     }
 }

@@ -205,3 +205,167 @@ async fn pending_list_since_filter_via_api() {
         "倒序=最近末见在前"
     );
 }
+
+/// F6（安全审查）：`/v1/fee-report` 注册制 report_token 准入——
+/// 签发→未带/错 token 401（同构体）→带 token 200 且 engine_id=绑定实例→
+/// 吊销后 401；签发/吊销各产 `report_token_change` 审计（audit-v1 的
+/// audit_event_inventory owner 指向本用例）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_token_admission_issue_gate_and_revoke() {
+    let (app, tok) = admin().await;
+    let now = app.clock.now_ms();
+    let body = serde_json::json!({
+        "batch_id": "RT-BATCH-1",
+        "rows": [row("s9:0xT.r9", "ETC", 3, 3, now)],
+    })
+    .to_string();
+
+    // 注册表为空 ⇒ §4.7「不可信遥测」匿名档维持（签发前行为不变）
+    assert_eq!(
+        app.post("/v1/fee-report", &body, "127.0.0.61").await.status,
+        200
+    );
+
+    // 签发（管理面 JWT+admin）
+    let issue = app
+        .post_authorized(
+            "/api/nexbea/platform/report-token",
+            &serde_json::json!({"instance": "engine-rt-test", "label": "t"}).to_string(),
+            &tok,
+            "127.0.0.2",
+        )
+        .await;
+    assert_eq!(issue.status, 200, "issue: {}", issue.body_str());
+    let plain = issue.json()["token"].as_str().unwrap().to_string();
+    assert!(
+        !plain.is_empty() && plain.len() >= 32,
+        "明文 token 仅签发响应携带"
+    );
+    assert_eq!(issue.json()["hash8"].as_str().unwrap().len(), 8);
+
+    // 注册表非空 ⇒ fail-closed：无头/错头 ⇒ 401 同构（无枚举面）
+    let b2 =
+        serde_json::json!({"batch_id": "RT-BATCH-2", "rows": [row("s9:0xT.r9", "ETC", 1, 1, now)]})
+            .to_string();
+    let r = app.post("/v1/fee-report", &b2, "127.0.0.62").await;
+    assert_eq!(r.status, 401, "缺 token 必须拒收: {}", r.body_str());
+    let r2 = app
+        .call_with_headers(
+            axum::http::Method::POST,
+            "/v1/fee-report",
+            &b2,
+            None,
+            "127.0.0.62",
+            &[("x-report-token", "bogus-token-AAAA".into())],
+        )
+        .await;
+    assert_eq!(r2.status, 401, "错 token 与缺 token 同构 401");
+    assert_eq!(
+        r.body_str(),
+        r2.body_str(),
+        "401 体同构=不区分缺/错（无枚举面）"
+    );
+
+    // 有效 token ⇒ 200，台账 engine_id=绑定实例（不再是 anon）
+    let b3 =
+        serde_json::json!({"batch_id": "RT-BATCH-3", "rows": [row("s9:0xT.r9", "ETC", 9, 8, now)]})
+            .to_string();
+    let ok = app
+        .call_with_headers(
+            axum::http::Method::POST,
+            "/v1/fee-report",
+            &b3,
+            None,
+            "127.0.0.63",
+            &[("x-report-token", plain.clone())],
+        )
+        .await;
+    assert_eq!(ok.status, 200, "带 token 放行: {}", ok.body_str());
+    let page = app
+        .get_authorized(
+            "/api/nexbea/platform/ledger?page=1&per_page=50&device=s9%3A0xT.r9",
+            &tok,
+            "127.0.0.2",
+        )
+        .await
+        .json();
+    let bound = page["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["device_id"] == "s9:0xT.r9" && i["routed_shares"] == 9)
+        .expect("token 批次已入账");
+    assert_eq!(bound["engine_id"], "engine-rt-test", "准入命中⇒实例可指认");
+    // 匿名档（b1）=anon
+    let anon = page["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["routed_shares"] == 3)
+        .expect("匿名档已入账");
+    assert_eq!(anon["engine_id"], "anon");
+
+    // 列表（只出指纹）
+    let list = app
+        .get_authorized("/api/nexbea/platform/report-tokens", &tok, "127.0.0.2")
+        .await
+        .json();
+    assert_eq!(list["tokens"].as_array().unwrap().len(), 1);
+    let hash8 = list["tokens"][0]["hash8"].as_str().unwrap().to_string();
+
+    // 再签发一枚（保持注册表非空——吊销**最后一枚**会回到 §4.7 匿名遥测档，
+    // 那是登记语义而非泄漏；本用例钉「吊销的 token 即刻失效」）。
+    let issue2 = app
+        .post_authorized(
+            "/api/nexbea/platform/report-token",
+            &serde_json::json!({"instance": "engine-rt-keep"}).to_string(),
+            &tok,
+            "127.0.0.2",
+        )
+        .await;
+    assert_eq!(issue2.status, 200, "issue2: {}", issue2.body_str());
+    // 吊销 ⇒ 该 token 再报 401（注册表仍非空 ⇒ 准入持续 fail-closed）
+    let rev = app
+        .post_authorized(
+            &format!("/api/nexbea/platform/report-token/{hash8}/revoke"),
+            "{}",
+            &tok,
+            "127.0.0.2",
+        )
+        .await;
+    assert_eq!(rev.status, 200, "revoke: {}", rev.body_str());
+    let b4 =
+        serde_json::json!({"batch_id": "RT-BATCH-4", "rows": [row("s9:0xT.r9", "ETC", 1, 1, now)]})
+            .to_string();
+    let r4 = app
+        .call_with_headers(
+            axum::http::Method::POST,
+            "/v1/fee-report",
+            &b4,
+            None,
+            "127.0.0.64",
+            &[("x-report-token", plain)],
+        )
+        .await;
+    assert_eq!(r4.status, 401, "吊销后即刻失效");
+    // 未吊销的另一枚仍可用
+    let plain2 = issue2.json()["token"].as_str().unwrap().to_string();
+    let b5 =
+        serde_json::json!({"batch_id": "RT-BATCH-5", "rows": [row("s9:0xT.r9", "ETC", 2, 2, now)]})
+            .to_string();
+    let r5 = app
+        .call_with_headers(
+            axum::http::Method::POST,
+            "/v1/fee-report",
+            &b5,
+            None,
+            "127.0.0.65",
+            &[("x-report-token", plain2)],
+        )
+        .await;
+    assert_eq!(r5.status, 200, "另一枚有效 token 不受吊销影响");
+
+    // 审计：issue×2 + revoke = 3 条 report_token_change
+    app.wait_for_audit_count("report_token_change", 3).await;
+    assert_eq!(app.audit_count("report_token_change").await, 3);
+}

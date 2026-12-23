@@ -81,7 +81,7 @@ async function tick() {
 async function loadDisclosure() {
   if (!meta.devFeeVisible) return
   try {
-    const { data } = await http.get<FeeDisclosure>(API.feeDisclosure, { skipAuthRedirect: true })
+    const { data } = await http.get<FeeDisclosure>(API.feeDisclosure!, { skipAuthRedirect: true })
     disclosure.value = data
     disclosureError.value = null
   } catch (e) {

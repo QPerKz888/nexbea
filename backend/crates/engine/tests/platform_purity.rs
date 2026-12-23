@@ -78,6 +78,7 @@ async fn t10_platform_with_zero_user_fee_produces_zero_rerouting() {
             poll_interval_ms: 600_000,
             grace_ms: 7 * 86_400_000,
             pinned_pubkeys: vec![rt.signing.pubkey_b64.clone()],
+            report_token: None,
         })
         .await;
 
@@ -100,7 +101,8 @@ async fn t10_platform_with_zero_user_fee_produces_zero_rerouting() {
             accept_per_sec: 1000,
             accept_burst: 2000,
             tls_ca_pem: None,
-            softban_secs: 600_000,
+            softban_window_ms: 600_000,
+            authorize_invalid_ban_ms: 900_000,
             flood_ban_secs: 600_000,
         }),
         fee: Some(access.clone()),

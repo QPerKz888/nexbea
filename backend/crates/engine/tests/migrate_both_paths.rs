@@ -60,7 +60,7 @@ fn open(dir: &std::path::Path) -> Connection {
 }
 
 #[test]
-fn path_a_original_backup_upgrades_to_v19() {
+fn path_a_original_backup_upgrades_to_v20() {
     let tmp = copy_fixture();
     let mut conn = open(tmp.path());
 
@@ -86,15 +86,16 @@ fn path_a_original_backup_upgrades_to_v19() {
         .unwrap();
     assert_eq!(ratio_pos_before, 3, "夹具两条 0.15 + 注入 0.2001");
 
-    // —— 跑 V5–V19（对已有 V1–V4 历史的库；V18=auto_listeners M4.4，V19=panel_settings M4.8）——
+    // —— 跑 V5–V20（对已有 V1–V4 历史的库；V18=auto_listeners M4.4，V19=panel_settings
+    //    M4.8，V20=report_tokens 安全审查 F6）——
     let applied =
         nexbea::db::migrate::run(&mut conn).expect("路径 A 升级必须成功（含 checksum 校验）");
     assert_eq!(
         applied,
-        (5..=19).collect::<Vec<u32>>(),
-        "已应用版本恰为 V5–V19"
+        (5..=20).collect::<Vec<u32>>(),
+        "已应用版本恰为 V5–V20"
     );
-    assert_eq!(nexbea::db::migrate::current_version(&conn).unwrap(), 19);
+    assert_eq!(nexbea::db::migrate::current_version(&conn).unwrap(), 20);
 
     // 2. servers 行数与四列删除
     let n_servers: i64 = conn
@@ -227,8 +228,8 @@ fn path_b_empty_db_applies_all_19() {
     let applied = nexbea::db::migrate::run(conn).unwrap();
     assert_eq!(
         applied,
-        (1..=19).collect::<Vec<u32>>(),
-        "空库一次应用 V1..V19"
+        (1..=20).collect::<Vec<u32>>(),
+        "空库一次应用 V1..V20"
     );
     let _ = tmp;
 }

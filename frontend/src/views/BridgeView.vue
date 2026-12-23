@@ -22,7 +22,7 @@ let timer: number | undefined
 
 async function load() {
   try {
-    const { data } = await http.get<BridgeStatus>(API.bridgeStatus)
+    const { data } = await http.get<BridgeStatus>(API.bridgeStatus!)
     st.value = data
     if (!dirty.value) rows.value = (data.map ?? []).map((m) => ({ ...m }))
     err.value = ''
@@ -33,7 +33,7 @@ async function load() {
 async function save() {
   busy.value = true
   try {
-    const { data } = await http.put<{ listening: string[] }>(API.bridgeMap, {
+    const { data } = await http.put<{ listening: string[] }>(API.bridgeMap!, {
       map: rows.value.filter((r) => r.listen.trim() !== ''),
     })
     ElMessage({ message: `OK → ${data.listening.join(', ')}`, type: 'success', duration: 2500 })

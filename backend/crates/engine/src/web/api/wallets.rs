@@ -1,15 +1,21 @@
 //! wallets 面（§8.2）：**v1 只读观测、写路径不注册**；行为门 = `POST /api/wallet/new`
 //! 在 v1 返回 405（路由存在但方法集只含 GET → axum MethodNotAllowed 405，T2 快照断言）。
 //!
-//! v2 写路径（D13-E1）：创建/启用/上调 `fee_bps>0` 必须带手打 `confirm_text`：
+//! v2 写路径（D13-E1）：创建/启用/上调 `fee_bps>0` **或改写生效行的抽水去向
+//! `addr`** 必须带手打 `confirm_text`：
 //! 期望句 = `我确认对本端口矿工启用 {fee_bps} bps 费率`；缺省/不匹配 ⇒ 422，
 //! 确认句原文进审计 diff（high）。
+//! 写面挂在 `require_auth` 层内（§2.2/§8.2 JWT+admin；安全审查修复）；审计
+//! 携带 actor（AuthedUser）+ source_ip（ConnectInfo）——费率行是收益敏感对象，
+//! 「谁从哪改的」必须可追。
 
 #[cfg(feature = "v2")]
-use axum::extract::{Path, State};
+use axum::extract::{connect_info::ConnectInfo, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 
+#[cfg(feature = "v2")]
+use crate::web::auth::AuthedUser;
 use crate::web::state::AppState;
 use serde_json::json;
 
@@ -79,9 +85,13 @@ fn validate_bps(bps: i32) -> Result<(), ApiError> {
 #[cfg(feature = "v2")]
 pub async fn wallet_new(
     State(st): State<AppState>,
+    axum::Extension(user): axum::Extension<AuthedUser>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     body: JsonBody<WalletUpsert>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let JsonBody(req) = body;
+    let actor = (user.uid.clone(), user.username.clone());
+    let ip = peer.ip().to_string();
     validate_bps(req.fee_bps)?;
     if req.fee_bps > 0 {
         // 新建即带费率 ⇒ 确认句必需
@@ -123,6 +133,10 @@ pub async fn wallet_new(
         req.fee_bps,
         req.confirm_text.clone(),
         None,
+        &actor,
+        &ip,
+        None,
+        None,
     )
     .await;
     Ok((
@@ -134,6 +148,8 @@ pub async fn wallet_new(
 #[cfg(feature = "v2")]
 pub async fn wallet_update(
     State(st): State<AppState>,
+    axum::Extension(user): axum::Extension<AuthedUser>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Path(id): Path<String>,
     body: JsonBody<WalletUpsert>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -141,20 +157,24 @@ pub async fn wallet_update(
     if req.id != id {
         return Err(ApiError::bad("id path/body mismatch"));
     }
+    let actor = (user.uid.clone(), user.username.clone());
+    let ip = peer.ip().to_string();
     validate_bps(req.fee_bps)?;
     let prev = st
         .db
         .send({
             let id = id.clone();
             move |conn| {
-                let mut stmt =
-                    conn.prepare("SELECT server_id, fee_bps, enabled FROM wallets WHERE id = ?1")?;
+                let mut stmt = conn.prepare(
+                    "SELECT server_id, fee_bps, enabled, addr FROM wallets WHERE id = ?1",
+                )?;
                 let out = stmt
                     .query_map(rusqlite::params![id], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, i32>(1)?,
                             r.get::<_, i32>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     })?
                     .next()
@@ -166,10 +186,14 @@ pub async fn wallet_update(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "wallet not found"))?;
 
-    // D13-E1 触发面：新值 fee_bps>0 且（启用 或 费率上调 或 从禁用启用）⇒ 确认句必需
+    // D13-E1 触发面：新值 fee_bps>0 且（启用 或 费率上调 或 从禁用启用 或
+    // **改写抽水去向 addr**——安全审查修复：此前「已启用+费率不上调+同端口」的
+    // 行改 addr 不触发确认句，可把最高 2000bps 的抽水去向静默换成攻击者钱包）
+    // ⇒ 确认句必需
     let rate_increased = req.fee_bps > prev.1;
     let enabling = prev.2 == 0 && req.enabled == 1;
-    if req.fee_bps > 0 && (rate_increased || enabling || prev.0 != req.server_id) {
+    let addr_changed = req.addr != prev.3;
+    if req.fee_bps > 0 && (rate_increased || enabling || prev.0 != req.server_id || addr_changed) {
         match req.confirm_text.as_deref() {
             Some(t) if t == expected_confirm_text(req.fee_bps) => {}
             _ => {
@@ -208,6 +232,11 @@ pub async fn wallet_update(
         req.fee_bps,
         req.confirm_text.clone(),
         Some(prev.1),
+        &actor,
+        &ip,
+        // addr 去向变化进 diff（before=旧 addr；after 里带新 addr 键）
+        Some(prev.3.as_str()),
+        addr_changed.then_some(req.addr.as_str()),
     )
     .await;
     Ok(Json(json!({ "message": "ok" })))
@@ -216,6 +245,8 @@ pub async fn wallet_update(
 #[cfg(feature = "v2")]
 pub async fn wallet_delete(
     State(st): State<AppState>,
+    axum::Extension(user): axum::Extension<AuthedUser>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let n =
@@ -237,13 +268,18 @@ pub async fn wallet_delete(
         EventType::WalletDelete,
         ResultKind::Success,
     );
+    e.actor_id = Some(user.uid.clone());
+    e.actor_name = Some(user.username.clone());
+    e.source_ip = Some(peer.ip().to_string());
     e.target_type = Some("wallet".into());
     e.target_id = Some(id);
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({ "message": "ok" })))
 }
 
 /// D13-E1：确认句原文入审计（high）；多费率行检测（INV-1/D15 黄条+审计各一次）。
+/// actor/source_ip 必填（写路径已认证，「谁从哪改的」=收益敏感变更的追溯底线）。
+#[allow(clippy::too_many_arguments)]
 #[cfg(feature = "v2")]
 async fn audit_wallet(
     st: &AppState,
@@ -253,6 +289,10 @@ async fn audit_wallet(
     new_bps: i32,
     confirm_text: Option<String>,
     old_bps: Option<i32>,
+    actor: &(String, String),
+    ip: &str,
+    old_addr: Option<&str>,
+    new_addr: Option<&str>,
 ) {
     let mut e = AuditEvent::new(
         st.now_ms(),
@@ -260,15 +300,32 @@ async fn audit_wallet(
         event,
         ResultKind::Success,
     );
+    e.actor_id = Some(actor.0.clone());
+    e.actor_name = Some(actor.1.clone());
+    e.source_ip = Some(ip.to_string());
     e.target_type = Some("wallet".into());
     e.target_id = Some(wallet_id.to_string());
-    e.diff_before = old_bps.map(|b| json!({ "old_rate": b }).to_string());
+    let mut before = match old_bps {
+        Some(b) => json!({ "old_rate": b }),
+        None => json!({}),
+    };
+    if let Some(a) = old_addr {
+        before["old_addr"] = json!(a);
+    }
+    e.diff_before = if before.is_object() && !before.as_object().unwrap().is_empty() {
+        Some(before.to_string())
+    } else {
+        None
+    };
     let mut after = json!({ "new_rate": new_bps });
     if let Some(ct) = &confirm_text {
         after["confirm_text"] = json!(ct);
     }
+    if let Some(a) = new_addr {
+        after["new_addr"] = json!(a);
+    }
     e.diff_after = Some(crate::audit::diff::redacted_json(&after));
-    st.audit.emit(e);
+    st.audit.emit(e).await;
 
     // INV-1 唯一生效行检查（§3.2/§12-D15）：>1 条 enabled=1 且 fee_bps>0 ⇒ 审计黄条源
     let sid = server_id.to_string();
@@ -300,7 +357,7 @@ async fn audit_wallet(
             json!({ "fee_rows_active": dup, "effective_first": dup.first(), "touched": wid })
                 .to_string(),
         );
-        st.audit.emit(e);
+        st.audit.emit(e).await;
     }
 }
 

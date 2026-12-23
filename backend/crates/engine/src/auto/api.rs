@@ -276,7 +276,7 @@ async fn listener_create(
         .to_string(),
     );
     e.severity = crate::audit::Severity::High;
-    rt.deps.audit.emit(e);
+    rt.deps.audit.emit(e).await;
     rt.refresh_coins().await;
     Ok(Json(json!({"ok": true, "id": id, "state": "stopped",
         "note": "create 后默认 stopped；显式 start 才收流（§5.1）"})))
@@ -328,7 +328,7 @@ async fn listener_update(
         .to_string(),
     );
     e.severity = crate::audit::Severity::High;
-    rt.deps.audit.emit(e);
+    rt.deps.audit.emit(e).await;
     rt.refresh_coins().await;
     Ok(Json(json!({"ok": true, "restart_required": running,
         "note": if running {"运行中实例使用启动时定义快照；改 bind/费率需 stop+start 生效"} else {"未运行，下次 start 即新定义"}})))
@@ -352,7 +352,7 @@ async fn listener_delete(
     e.target_id = Some(id.clone());
     e.reason = Some("listener deleted".into());
     e.severity = crate::audit::Severity::High;
-    rt.deps.audit.emit(e);
+    rt.deps.audit.emit(e).await;
     Ok(Json(json!({"ok": true})))
 }
 

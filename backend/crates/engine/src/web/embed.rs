@@ -11,8 +11,26 @@ use rust_embed::RustEmbed;
 use crate::web::error::ApiError;
 use crate::web::state::AppState;
 
+/// 轨道专属 SPA 资产（安全审查①/规格 M3.5）：前端以 `--mode v1|v2|platform`
+/// 三轨构建（`npm run build:v1|v2|platform` → `dist-v1|dist-v2|dist`），
+/// 路由表/API 路径表按编译期常量 `__NEXBEA_TRACK__` 裁剪——**v1 二进制不再
+/// 内嵌 fee/platform/auto/bridge 前端代码块**（chunk 名与 API 路径字面量在
+/// 构建期即被剔除，`xtask audit-v1` 资产门对 dist 源树 grep 机械复核）。
+/// rust-embed 的 compression 特性使 exe 字节门对压缩资产失明，因此该断言
+/// 必须落在**未压缩的构建产物目录**上（embed 输入 == 内嵌内容，同源可证）。
+#[cfg(feature = "platform")]
 #[derive(RustEmbed)]
 #[folder = "../../../frontend/dist"]
+pub struct Asset;
+
+#[cfg(all(feature = "v2", not(feature = "platform")))]
+#[derive(RustEmbed)]
+#[folder = "../../../frontend/dist-v2"]
+pub struct Asset;
+
+#[cfg(not(feature = "v2"))]
+#[derive(RustEmbed)]
+#[folder = "../../../frontend/dist-v1"]
 pub struct Asset;
 
 /// 本地 dev 覆盖（任务 M3「本地 dev 走环境变量覆盖」）：`NEXBEA_SPA_DIR` 指向

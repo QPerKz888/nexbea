@@ -173,6 +173,7 @@ async fn harness() -> (TestApp, Arc<nexbea::fee::FeeAccess>, Stub) {
             poll_interval_ms: 3_600_000,
             grace_ms: GRACE_7D,
             pinned_pubkeys: pinned,
+            report_token: None,
         })
         .await;
     (app, access, stub)

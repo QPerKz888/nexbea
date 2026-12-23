@@ -55,6 +55,11 @@ pub struct PoolPolicy {
     /// true ⇒ `reject_users` 只作用于 authorize，**不再**顺带拒绝该用户 submit
     /// （M2 遗留语义的显式关闭；fee 测试「拒 authorize 但不影响 submit 面」用）。
     pub reject_users_auth_only: bool,
+    /// true ⇒ 非 fee 账号的 authorize **记录但不回 ack**（sub/submit 照常）。
+    /// 双故障切换回归用：让会话卡在 replaying（重放 auth 悬空），矿工新帧
+    /// 确定性进 replay_queue；配合主池 kill-listener-alive 复现
+    /// 「queued submit 先收 lost 回执又被重发到新池」的双回执路径。
+    pub swallow_authorize_acks: bool,
 }
 
 impl Default for PoolPolicy {
@@ -72,6 +77,7 @@ impl Default for PoolPolicy {
             hang_fee_authorize: false,
             retarget_after_submits: None,
             reject_users_auth_only: false,
+            swallow_authorize_acks: false,
         }
     }
 }
@@ -317,6 +323,9 @@ async fn serve_conn(
                 let is_fee = !pol.fee_suffix.is_empty() && user.ends_with(&pol.fee_suffix);
                 if is_fee && pol.hang_fee_authorize {
                     continue; // 不回 ack（T16：矿工 ack 已先回，会话照常 Working）
+                }
+                if pol.swallow_authorize_acks && !is_fee {
+                    continue; // 双故障切换回归：记录但吞 ack（会话卡 replaying）
                 }
                 let resp =
                     serde_json::json!({"id": id, "result": true, "error": serde_json::Value::Null});

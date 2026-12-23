@@ -54,11 +54,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_db_reaches_v18() {
+    fn fresh_db_reaches_v20() {
         let conn = &mut Connection::open_in_memory().unwrap();
         crate::db::configure_conn(conn).unwrap();
         let applied = run(conn).unwrap();
-        assert_eq!(applied.len(), 19, "空库应一次应用 V1..V19");
-        assert_eq!(current_version(conn).unwrap(), 19);
+        // V20=report_tokens（安全审查 F6，§4.7 注册制准入）新增
+        assert_eq!(applied.len(), 20, "空库应一次应用 V1..V20");
+        assert_eq!(current_version(conn).unwrap(), 20);
     }
 }

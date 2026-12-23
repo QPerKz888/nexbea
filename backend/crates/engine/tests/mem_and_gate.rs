@@ -14,7 +14,12 @@
 //!   不反向放宽 TCP 组的 300MB 验收数。
 //!
 //! 地址细节：矿机绑 127.x 独立源 IP + 显式源端口（不占 Windows 动态端口段），
-//! 代理→池的 1 万条上游连接吃动态端口（16384 个，够用）；全部 127/8 本地回环。
+//! 代理→池的 1 万条上游连接吃动态端口——本机实测动态段仅 13977 个
+//! （`netsh int ipv4 show dynamicport tcp`：1024 起 13977 个，非 Win11 默认
+//! 49152 起 16384），一组 10k 已接近上限，两组**并发必饥饿**（2026-12-23
+//! 并发实跑：pool fd 7628/5326、up_connect_fail 5.3 万、RSS 互染 665/626MB）。
+//! ⇒ 两个 `#[ignore]` 重组经 [`ten_k_slot`] 进程级串行 + 组间 150s 冷却
+//! （TIME_WAIT 120s+裕量），闸只隔离测量环境，**不改任何验收断言口径**。全部 127/8 本地回环。
 
 mod common;
 
@@ -301,8 +306,52 @@ fn t12_n() -> usize {
         .unwrap_or(10_000)
 }
 
+// —————————————————————————— 10k 重组串行闸 ——————————————————————————
+//
+// 背景（2026-12-23 实测）：libtest 对 `-- --ignored` 默认并行跑两个 10k 测试，
+// 两组各自需要 1 万上游动态端口，而本机动态段仅 13977 个 ⇒ 端口饥饿 + 上一组
+// TIME_WAIT 未消退即开跑下一组 + RSS 交叉污染（一个进程的堆被两组会话共享）。
+// 单跑口径（阶段报告 M2：TCP 270.9MB / TLS 553.4MB）才是该预算的本意。
+// 本闸把两组强制串行并加组间冷却；**所有验收断言原样保留**。
+
+fn ten_k_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+static LAST_10K_EXIT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// Windows TIME_WAIT 默认 120s + 裕量。
+const TEN_K_COOLDOWN_MS: i64 = 150_000;
+
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+struct TenKSlot(Option<tokio::sync::MutexGuard<'static, ()>>);
+impl Drop for TenKSlot {
+    fn drop(&mut self) {
+        // 先记退出时刻（含 panic 撤退路径），再释放互斥 ⇒ 后到者必付冷却。
+        LAST_10K_EXIT_MS.store(epoch_ms(), Ordering::Relaxed);
+        drop(self.0.take());
+    }
+}
+
+async fn ten_k_slot() -> TenKSlot {
+    let g = ten_k_gate().lock().await;
+    let last = LAST_10K_EXIT_MS.load(Ordering::Relaxed);
+    let wait = last + TEN_K_COOLDOWN_MS - epoch_ms();
+    if wait > 0 {
+        eprintln!("[T12] 组间冷却 {wait}ms（等上一组 10k 上游 TIME_WAIT 端口消退）");
+        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+    }
+    TenKSlot(Some(g))
+}
+
 #[allow(non_snake_case)] // N=测试规模常量（环境变量可覆盖）
 async fn ten_k_sessions(tls_miner: bool, tls_pool: bool) -> (f64, u64, u64, usize) {
+    let _slot = ten_k_slot().await;
     let N: usize = t12_n();
     const BATCH: usize = 250;
     let batch_pause = if tls_miner { 250 } else { 150 }; // 握手/accept 风暴限流

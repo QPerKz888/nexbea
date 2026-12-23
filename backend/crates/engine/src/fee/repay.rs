@@ -108,7 +108,7 @@ pub async fn void_disallowed(
             ResultKind::Deferred,
         );
         e.reason = Some(format!("repay_allowed=false: {n} 条欠账作废"));
-        audit.emit(e);
+        audit.emit(e).await;
     }
     n
 }

@@ -453,7 +453,7 @@ impl AutoRuntime {
         self.running.lock().unwrap().contains_key(id)
     }
 
-    fn audit_listener(
+    async fn audit_listener(
         &self,
         ev: EventType,
         id: &str,
@@ -478,7 +478,7 @@ impl AutoRuntime {
             e.diff_after = Some(d.to_string());
         }
         e.severity = Severity::High;
-        self.deps.audit.emit(e);
+        self.deps.audit.emit(e).await;
     }
 
     /// Stopped → Binding → Listening；失败 ⇒ Failed{error}（面板可见、可重试）。
@@ -518,7 +518,8 @@ impl AutoRuntime {
                     false,
                     Some(e.clone()),
                     None,
-                );
+                )
+                .await;
                 return Err(e);
             }
         };
@@ -589,7 +590,8 @@ impl AutoRuntime {
             true,
             Some(format!("bound {addr}")),
             None,
-        );
+        )
+        .await;
         Ok(addr)
     }
 
@@ -616,7 +618,8 @@ impl AutoRuntime {
             true,
             Some("draining".into()),
             None,
-        );
+        )
+        .await;
         true
     }
 
@@ -845,8 +848,13 @@ impl AutoRuntime {
     }
 
     /// §5.5/D13-E2：`/fee/verify` 的托管费分支。按**监听器 bind 端口**命中 ⇒
-    /// store 键=`auto:{id}` 整串 worker 匹配 + 身份钱包精确匹配；任何不匹配
-    /// 返回 None（调用方回落同构 404=存在性零泄露，与端口面方言一致）。
+    /// 与端口面**同一匹配语义**（安全审查 F4 修复）：矿工用**自己的**
+    /// `(wallet, worker)` 查询——store 键=`auto:{id}` × worker_key（authorize
+    /// 转发串，§3.3 注 6 工人粒度不变），`split_username` 剥出 (钱包段, 工人段)
+    /// 与查询整串精确比对。此前误以「监听器 fee 钱包==查询钱包 + worker 段=
+    /// 转发全串」判命中 ⇒ 矿工实际无法自证，托管通道自证面失效。
+    /// 任何不匹配返回 None（调用方回落同构 404=存在性零泄露）；
+    /// 计数=§8.3 近 24h 窗口值（与端口面同源 helper）。
     pub async fn verify_hosting(
         &self,
         port: i64,
@@ -862,26 +870,34 @@ impl AutoRuntime {
             let Some(access) = &self.deps.fee else {
                 return None;
             };
-            let entry = access.store.get(&format!("auto:{}", d.id), worker)?;
-            let (coin, user_wallet) = entry.lock().unwrap().identity();
-            if user_wallet.as_ref() != wallet {
-                return None; // 钱包不匹配=未知目标（同构 404 面）
+            let sid = format!("auto:{}", d.id);
+            for ((s, wk), entry) in access.store.snapshot() {
+                if s != sid {
+                    continue;
+                }
+                let (obs_wallet, obs_worker) = crate::proxy::util::split_username(&wk);
+                if obs_wallet != wallet || obs_worker != worker {
+                    continue; // 精确整串匹配（同端口面方言；无枚举面）
+                }
+                let (coin, _user_wallet) = entry.lock().unwrap().identity();
+                let now = access.now_ms();
+                let (c, window_start_ms) =
+                    access.window_24h_for(&s, &wk, entry.lock().unwrap().counters(), now);
+                return Some(json!({
+                    "wallet": wallet, "worker": worker, "port": port,
+                    "window_hours": 24, "window_start_ms": window_start_ms,
+                    "triggered": d.fee_bps > 0,
+                    "channel": "auto_hosting",
+                    "listener": d.id,
+                    "coin": coin.as_ref(),
+                    "fee_wallet_masked": mask_wallet(d.fee_wallet.as_deref()),
+                    "routed_user": c.routed_user, "routed_dev": 0,
+                    "accepted_user": c.accepted_user, "accepted_dev": 0,
+                    "rejected": c.routed_rejected,
+                    "user_fee_bps_active": d.fee_bps,
+                    "dev_state": "not_applicable", "dev_effective_bps": 0,
+                }));
             }
-            let c = entry.lock().unwrap().counters();
-            return Some(json!({
-                "wallet": wallet, "worker": worker, "port": port,
-                "window_hours": 24,
-                "triggered": d.fee_bps > 0,
-                "channel": "auto_hosting",
-                "listener": d.id,
-                "coin": coin.as_ref(),
-                "fee_wallet_masked": mask_wallet(d.fee_wallet.as_deref()),
-                "routed_user": c.routed_user, "routed_dev": 0,
-                "accepted_user": c.accepted_user, "accepted_dev": 0,
-                "rejected": c.routed_rejected,
-                "user_fee_bps_active": d.fee_bps,
-                "dev_state": "not_applicable", "dev_effective_bps": 0,
-            }));
         }
         None
     }

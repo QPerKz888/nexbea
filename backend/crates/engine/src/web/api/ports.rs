@@ -479,7 +479,7 @@ async fn audit_simple(
     e.target_type = target_type;
     e.target_id = target_id;
     e.diff_after = Some(crate::audit::diff::redacted_json(&diff));
-    st.audit.emit(e);
+    st.audit.emit(e).await;
 }
 
 /// 装配层公共入口（app.rs 启动编排）：解析失败=None（调用方写 error 列）。

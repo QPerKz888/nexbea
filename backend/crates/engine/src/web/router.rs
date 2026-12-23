@@ -97,9 +97,32 @@ pub fn build(state: AppState) -> Router {
             "/api/nexbea/security/totp/recovery",
             get(security::totp_recovery),
         )
+        // 锁定态（§8.3 lockout 组；§7.2/D17 双入口面板腿：查询只读，
+        // clear/lock 须当前口令+审计——远程推进的锁定不再只剩本机 CLI）
+        .route(
+            "/api/nexbea/security/lockout/{username}",
+            get(security::lockout_get),
+        )
+        .route(
+            "/api/nexbea/security/lockout/clear",
+            post(security::lockout_clear),
+        )
+        .route(
+            "/api/nexbea/security/lockout/lock",
+            post(security::lockout_lock),
+        )
+        // §8.2 保名兼容子集（安全审查④：原版 §C 路径逐条保名——日志族/
+        // 币种字典/聚合观测/系统盘/cert 族/本地配置重载 + 删除的 ratio 通道
+        // 410 指路；实现在 web/api/legacy.rs，全构建无 feature 门控）
+        .merge(crate::web::api::legacy::compat_routes())
         // 会话
         .route("/api/_/logout", post(auth::logout))
         .route("/api/_/changepassword", post(auth::changepassword))
+        // 钱包写面（§8.2/§2.2：写路径=JWT+admin；**必须在 require_auth 层内**——
+        // 安全审查修复：此前合入 public 链 ⇒ v2 写路由绕过 JWT，任何可触面板
+        // 端口者可新建/篡改/删除生效费率行）。v1 行为门（POST⇒405）不受影响：
+        // 方法集缺失仍由 MethodRouter 裁决（T2 断言携带合法 token，405 面不变）。
+        .merge(wallet_routes())
         // fee 认证面（v2+；v1 空路由=T2 负样本 404）+ 桥面（v2+）+ 平台运营面（platform）
         .merge(fee_authed_routes())
         .merge(bridge_authed_routes())
@@ -112,7 +135,6 @@ pub fn build(state: AppState) -> Router {
     use tower_http::trace::TraceLayer;
     public
         .merge(authed)
-        .merge(wallet_routes())
         .merge(fee_public_routes())
         .merge(platform_public_routes())
         .fallback(embed::spa_fallback)

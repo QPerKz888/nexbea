@@ -58,7 +58,8 @@ impl ProxyTestApp {
             accept_per_sec: 1,
             accept_burst: 8,
             tls_ca_pem: None,
-            softban_secs: 600_000,
+            softban_window_ms: 600_000,
+            authorize_invalid_ban_ms: 900_000,
             flood_ban_secs: 600_000,
         };
         Self::with_section_ca(section, extra_ca_pem).await
@@ -84,7 +85,8 @@ impl ProxyTestApp {
             accept_per_sec: 1000,
             accept_burst: 2000,
             tls_ca_pem: None,
-            softban_secs: 600_000,
+            softban_window_ms: 600_000,
+            authorize_invalid_ban_ms: 900_000,
             flood_ban_secs: 600_000,
         };
         let tls_client = nexbea::proxy::connection::pool_client_config(None).unwrap();

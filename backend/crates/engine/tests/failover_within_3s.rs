@@ -283,6 +283,140 @@ async fn all_pools_dead_sends_standard_error_and_closes() {
     assert!(closed.is_none(), "错误帧后断开，不再假 job");
 }
 
+/// 安全审查②回归钉：**二次故障切换 = 每条矿工请求恰好一条诚实回执**。
+///
+/// 构造：主池 A 正常（kill() 只断存量连接、listener 保留 ⇒ 第二轮可回切）；
+/// 备池 B `swallow_authorize_acks`（收 authorize 但不回 ack ⇒ 会话永远卡在
+/// replaying）。时间线：
+/// 1. 会话建立在 A（sub/auth ack 已送达矿工 ⇒ awaiting 旗标落定）；
+/// 2. kill A ⇒ failover#1 ⇒ 重连 B ⇒ begin_replay 的 auth 被 B 吞 ⇒ replaying=true；
+/// 3. 矿工 q1/q2 确定性进 replay_queue（登记 forward_pending 后入队）；
+/// 4. 等过 FAILOVER_BUDGET(2200ms) 再发 q3 ⇒ pump_queue 静默守卫 ⇒ failover#2：
+///    flush 对 q1..q3 各发一条 "upstream connection lost" 并清映射；
+/// 5. failover#2 回切 A（正常 ack 一切）⇒ 重放完成 ⇒ pump_queue 冲刷 replay_queue。
+///
+/// 缺陷形态（修复前）：第 5 步把已发过丢失回执的 q1..q3 **重发**给 A ⇒ 矿工对
+/// 同一 submit 先收 lost 后收池 true（双回执）+ A 实收本该「未达池」的份额
+/// （收益/审计口径失真）。修复后：failover 丢弃「已定回执」帧 ⇒ 每 id 恰一条。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn double_failover_never_double_acks_queued_submits() {
+    let a = MockPool::start_named("A-df", PoolPolicy::default()).await;
+    let b = MockPool::start_named(
+        "B-df",
+        PoolPolicy {
+            swallow_authorize_acks: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let app = ProxyTestApp::with_proxy(false, false).await;
+    let (_sid, addr) = app
+        .start_port(server_row(
+            "srv-df",
+            a.addr_str(),
+            Some(b.addr_str()),
+            0,
+            0,
+            0,
+        ))
+        .await;
+
+    let user = "0xDF.rig1";
+    let mut m = RawMiner::connect(addr).await;
+    m.send("mining.subscribe", serde_json::json!(["dfminer/1"]))
+        .await;
+    let auth_id = m
+        .send("mining.authorize", serde_json::json!([user, "x"]))
+        .await;
+    let ack = m
+        .read_until(Duration::from_secs(3), |v| {
+            v["id"] == serde_json::json!(auth_id)
+        })
+        .await
+        .expect("authorize ack via A");
+    assert_eq!(ack["result"], true);
+
+    // ② kill A ⇒ failover#1 重连 B：等 B 实收重放 authorize（此时 replaying=true，
+    //    且 B 吞 ack ⇒ 守卫窗口可靠）。
+    a.kill();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if b.stats.snap().authorizes >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "3s 内未重放 authorize 到 B（failover#1 退化）"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // ③ 卡 replaying 期间投两条（确定性进 replay_queue；不读回执）。
+    let q1 = m.submit(user, "q1").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let q2 = m.submit(user, "q2").await;
+
+    // ④ 静默超预算 ⇒ 下一条帧的 pump 触发 failover#2（对 q1/q2/q3 flush 丢失回执）。
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    let q3 = m.submit(user, "q3").await;
+
+    // failover#2 回切 A：重放 sub+auth 得到 ack ⇒ replaying=false ⇒ 冲刷队列。
+    // 若缺陷存在，q1..q3 会在这一刻被重发进 A。
+    let mut got_lost = 0usize;
+    let mut got_true = 0usize;
+    let qids = [q1, q2, q3];
+    let collect_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < collect_deadline {
+        let v = match m.read_frame(Duration::from_millis(600)).await {
+            Some(v) => v,
+            None => break,
+        };
+        if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
+            if qids.contains(&id) {
+                if v["result"] == serde_json::json!(true) {
+                    got_true += 1;
+                } else if v.to_string().contains("upstream connection lost") {
+                    got_lost += 1;
+                }
+            }
+        }
+        if got_lost + got_true >= 3 {
+            break;
+        }
+    }
+    assert_eq!(
+        got_lost, 3,
+        "q1..q3 各恰一条诚实丢失回执（先 lost 后池 true = 双回执违规）"
+    );
+    assert_eq!(
+        got_true, 0,
+        "已回执 lost 的 submit 绝不得再出现池端成功回执"
+    );
+    let a_seen: Vec<String> = a
+        .submits
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, n, _)| n.clone())
+        .filter(|n| n == "q1" || n == "q2" || n == "q3")
+        .collect();
+    assert!(
+        a_seen.is_empty(),
+        "A 不得实收已发丢失回执的 queued submit（实际收到 {a_seen:?}）"
+    );
+    let b_seen: usize = b
+        .submits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, n, _)| n == "q1" || n == "q2" || n == "q3")
+        .count();
+    assert_eq!(
+        b_seen, 0,
+        "queued 帧滞留 B 期间不得被送达（B 全程静默吞 ack）"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connect_probe_falls_back_to_address2() {
     // 建连探测语义：主池=已关闭端口（连不上）⇒ 首连即用备用池（docs §B4）。

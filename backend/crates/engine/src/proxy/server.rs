@@ -491,7 +491,7 @@ pub(crate) fn note_handshake_flood(deps: &ProxyDeps, spec: &PortSpec, ip: IpAddr
             let mut e = AuditEvent::new(now, iid, EventType::HandshakeFloodBan, ResultKind::Denied);
             e.reason = Some("subscribe > limit/min/ip -> ban 10min".into());
             e.severity = Severity::Medium;
-            audit.emit(e);
+            audit.emit(e).await;
         }
     });
 }

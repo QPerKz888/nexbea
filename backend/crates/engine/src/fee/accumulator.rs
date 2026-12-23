@@ -67,6 +67,24 @@ pub struct RouterCounters {
     pub debt_injected: u64,
 }
 
+impl RouterCounters {
+    /// 逐字段饱和差（§8.3 近 24h 窗口=当前累计 − 基线快照；单写者时序保证
+    /// 差非负，饱和仅防御）。
+    pub fn saturating_sub(&self, base: &Self) -> Self {
+        Self {
+            acc_events: self.acc_events.saturating_sub(base.acc_events),
+            routed_user: self.routed_user.saturating_sub(base.routed_user),
+            routed_dev: self.routed_dev.saturating_sub(base.routed_dev),
+            accepted_user: self.accepted_user.saturating_sub(base.accepted_user),
+            accepted_dev: self.accepted_dev.saturating_sub(base.accepted_dev),
+            routed_rejected: self.routed_rejected.saturating_sub(base.routed_rejected),
+            unbanked_paused: self.unbanked_paused.saturating_sub(base.unbanked_paused),
+            unbanked_capped: self.unbanked_capped.saturating_sub(base.unbanked_capped),
+            debt_injected: self.debt_injected.saturating_sub(base.debt_injected),
+        }
+    }
+}
+
 /// 每 `(server_id, worker_key)` 一个实例，宿主 [`FeeAccumStore`]（§3.3 注 6：
 /// 断线不清除、重启从 `fee_accum` 装载）。
 #[derive(Debug)]

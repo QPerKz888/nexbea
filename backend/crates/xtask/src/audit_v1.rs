@@ -14,13 +14,26 @@
 //!    若落在**迁移白名单区间**（±窗口内含 `V<digits>__` 版本标记，对应 refinery
 //!    内嵌迁移 SQL 产物区，§2.3-4 第三条豁免）则放行；白名单规则与命中偏移随
 //!    `audit-v1-report.json` 落盘供审查。
-//! 3. 自测四样本（§2.3-6）固化于 `cargo test -p xtask`：①PASS fixture；
+//! 3. **资产门（安全审查①/规格 M3.5，2026-12-24 补）**：rust-embed 的
+//!    compression 特性让本文件的 exe 字节门对**内嵌前端资产**结构性失明
+//!    （zstd 压缩后 grep 不可见），exe PASS 只证明 Rust 编译单元纯净。
+//!    前端已改为轨道三构建（`--mode v1|v2|platform` → `dist-v1|dist-v2|dist`，
+//!    路由表/API 路径按编译期常量裁剪），本门把 M3.5 的「前端构建产物 grep
+//!    断言」落在**未压缩的 embed 输入目录**上（同源可证）：
+//!    - `frontend/dist-v1` 缺失 ⇒ `ASSET_SOURCE_ABSENT` **FAIL**（禁止静默跳过）；
+//!    - v1 禁表（capability chunk 名 + 全量 API 路径面）零命中；
+//!    - `frontend/dist-v2` 同样零命中其禁表（platform/auto 面），且**对照标记**
+//!      （fee/bridge 真实在位）必须命中——防「恒绿扫描器」（§2.3-6 同纪律）；
+//!    - `frontend/dist`（platform）对照标记必须命中。
+//! 4. 自测四样本（§2.3-6）固化于 `cargo test -p xtask`：①PASS fixture；
 //!    ②注入 `ShareRouter` 必 FAIL；③兼容契约 `fee_bps` 必 PASS；
 //!    ④符号门两例——④a 含 `nexbea::fee::` 串的样本必被命中（字节通道 +
 //!    符号名匹配纯函数双钉）；④b **真 PE 最小 fixture**（有节表、无 debug
-//!    directory）必报 `SYMBOL_SOURCE_ABSENT`（证明「符号不可得≠通过」）。
+//!    directory）必报 `SYMBOL_SOURCE_ABSENT`（证明「符号不可得≠通过」）；
+//!    ⑤资产门三例（合成 dist 树）：干净过门 / 植入 `PlatformView` 必 FAIL /
+//!    对照标记缺失必 CONTROL_FAILED。
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::Command;
 
@@ -211,6 +224,129 @@ pub enum SymbolSource {
     NotPe,
 }
 
+// —————————————————————————— 资产门（前端构建产物；规格 M3.5，安全审查①）——————————————————————————
+
+/// v1 资产禁表：capability chunk 名 + API 路径面（i18n 文案已去全路径字面量，
+/// 本表因此可以全严：任何命中=轨道构建退化或资产被手改）。
+pub const FORBIDDEN_V1_ASSETS: &[&str] = &[
+    "PlatformView",
+    "AutoChannelsView",
+    "BridgeView",
+    "/api/nexbea/fee/",
+    "/api/nexbea/platform/",
+    "/api/nexbea/auto/",
+    "/api/nexbea/bridge/",
+    "/fee/verify",
+    "pending-coin",
+    "fee-config",
+    "fee_config",
+];
+
+/// v2 资产禁表（platform/auto 面；fee/bridge 是 v2 合法能力，不在禁表）。
+pub const FORBIDDEN_V2_ASSETS: &[&str] = &[
+    "PlatformView",
+    "AutoChannelsView",
+    "/api/nexbea/platform/",
+    "/api/nexbea/auto/",
+];
+
+/// v2 对照标记：fee/bridge 必须真实在位，否则=构建退化/扫描器空转 ⇒
+/// CONTROL_FAILED（§2.3-6 反「恒绿」同纪律）。
+pub const V2_CONTROL_MARKERS: &[&str] = &["/api/nexbea/fee/", "BridgeView"];
+
+/// platform 对照标记（dist 全量面在位）。
+pub const PLATFORM_CONTROL_MARKERS: &[&str] = &[
+    "PlatformView",
+    "AutoChannelsView",
+    "/api/nexbea/platform/",
+    "/fee/verify",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetHit {
+    pub file: String,
+    pub needle: String,
+    pub count: usize,
+}
+
+/// 树内全文件（手写栈递归，零新依赖；前端产物无符号链接环）。
+pub fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// 资产门扫描（二进制安全：直扫文件字节；供自测注入合成树）。
+pub fn scan_assets(dir: &Path, bans: &[&str]) -> Vec<AssetHit> {
+    let mut hits = Vec::new();
+    for f in walk_files(dir) {
+        let Ok(data) = std::fs::read(&f) else {
+            continue;
+        };
+        for needle in bans {
+            let mut cursor = 0usize;
+            let mut count = 0usize;
+            while let Some(pos) = memchr::memmem::find(&data[cursor..], needle.as_bytes()) {
+                count += 1;
+                cursor += pos + 1;
+            }
+            if count > 0 {
+                hits.push(AssetHit {
+                    file: f.display().to_string(),
+                    needle: needle.to_string(),
+                    count,
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.file.cmp(&b.file).then(a.needle.cmp(&b.needle)));
+    hits
+}
+
+pub fn asset_gate(dir: &Path, bans: &[&str]) -> Result<(), Vec<AssetHit>> {
+    let hits = scan_assets(dir, bans);
+    if hits.is_empty() {
+        Ok(())
+    } else {
+        Err(hits)
+    }
+}
+
+/// 对照门：每个标记至少命中一次（非空自证，同符号门 ④a 纪律）。
+pub fn control_gate(dir: &Path, markers: &[&str]) -> Result<(), Vec<String>> {
+    let files: Vec<Vec<u8>> = walk_files(dir)
+        .into_iter()
+        .filter_map(|f| std::fs::read(f).ok())
+        .collect();
+    let missing: Vec<String> = markers
+        .iter()
+        .filter(|m| {
+            !files
+                .iter()
+                .any(|d| memchr::memmem::find(d, m.as_bytes()).is_some())
+        })
+        .map(|m| m.to_string())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
 pub fn run() -> Result<()> {
     let dir = crate::backend_dir();
     // M4.7 起 default 清空：零抽水审计构建必须显式点名 v1 轨道（§2.1/§2.3-1）。
@@ -288,6 +424,74 @@ pub fn run() -> Result<()> {
         }
     }
 
+    // 门 3（资产层，安全审查①/规格 M3.5）：exe 字节门对 rust-embed 压缩资产
+    // 结构性失明 ⇒ 「前端构建产物 grep 断言」必须落在**未压缩的 embed 输入
+    // 目录**（== 内嵌内容，同源可证）。契约：审计前先跑 `npm run build:all`
+    // 产出三轨 dist；dist-v1/dist-v2 缺位 = ASSET_SOURCE_ABSENT（禁止静默跳）。
+    let frontend = dir
+        .parent()
+        .context("backend 目录无父级，定位不到 frontend")?
+        .join("frontend");
+    let mut asset_report = serde_json::Map::new();
+    for (track, sub, bans) in [
+        ("v1", "dist-v1", FORBIDDEN_V1_ASSETS),
+        ("v2", "dist-v2", FORBIDDEN_V2_ASSETS),
+    ] {
+        let d = frontend.join(sub);
+        if !d.is_dir() {
+            bail!(
+                "ASSET_SOURCE_ABSENT: {track} 轨资产目录缺失（{}）——先在 frontend 执行 \
+                npm run build:{track}；禁止静默跳过资产门",
+                d.display()
+            );
+        }
+        let files = walk_files(&d).len();
+        if let Err(hits) = asset_gate(&d, bans) {
+            for h in hits.iter().take(10) {
+                println!(
+                    "FAIL(资产门 {track}): {:?} @ {} (x{})",
+                    h.needle, h.file, h.count
+                );
+            }
+            bail!(
+                "资产门 {track} 命中 {} 处——{track} 轨前端产物含被禁能力面（M3.5：v1/v2 \
+                构建路由表无 platform 路径）",
+                hits.len()
+            );
+        }
+        println!("$ 资产门 {track}: {}（{files} 文件，零命中）", d.display());
+        asset_report.insert(format!("{track}_files_scanned"), serde_json::json!(files));
+    }
+    // 对照（反恒绿）：v2 轨必须真实含 fee/bridge 面；platform dist 在位时
+    // 必须全量在位（缺位=如实 SKIPPED，不构成 v1 审计结论的一部分）。
+    let d2 = frontend.join("dist-v2");
+    if let Err(m) = control_gate(&d2, V2_CONTROL_MARKERS) {
+        bail!("CONTROL_FAILED(v2): dist-v2 对照标记缺失 {m:?}——fee/bridge 未进 v2 资产或构建退化");
+    }
+    let dp = frontend.join("dist");
+    if dp.is_dir() {
+        if let Err(m) = control_gate(&dp, PLATFORM_CONTROL_MARKERS) {
+            bail!("CONTROL_FAILED(platform): dist 对照标记缺失 {m:?}");
+        }
+        asset_report.insert(
+            "controls".into(),
+            serde_json::json!({"v2": "PASS", "platform": "PASS"}),
+        );
+    } else {
+        asset_report.insert(
+            "controls".into(),
+            serde_json::json!({"v2": "PASS", "platform": "SKIPPED(dist 不在位)"}),
+        );
+    }
+    asset_report.insert(
+        "scope".into(),
+        serde_json::json!(
+            "M3.5 前端构建产物 grep 断言：v1/v2 构建路由表+API 路径表无 platform/auto（v1 另禁 fee/bridge）路径；\
+            落点=未压缩 embed 输入目录 dist-v1|dist-v2（rust-embed compression 使 exe 字节门对资产失明，\
+            资产层断言与 exe 门互补而非替代）"
+        ),
+    );
+
     let report = serde_json::json!({
         "binary": exe.display().to_string(),
         "sha256": crate::sha256_file(&exe)?,
@@ -300,6 +504,7 @@ pub fn run() -> Result<()> {
             "hits": hits.iter().map(|h| serde_json::json!({"needle": h.needle, "offset": h.offset, "whitelisted": h.whitelisted})).collect::<Vec<_>>(),
             "violations": bad.len(),
         },
+        "asset_gate": serde_json::Value::Object(asset_report),
         "symbol_source": format!("{sym:?}"),
         "symbol_gate": {
             "forbidden_symbol_prefixes": FORBIDDEN_SYMBOL_PREFIXES,
@@ -318,7 +523,7 @@ pub fn run() -> Result<()> {
         }
         bail!("audit-v1 字节门命中 {} 处（详见 report）", bad.len());
     }
-    println!("audit-v1 PASS（符号主门双通道零命中 + 字节次门合规 + RSDS/pdb 可得性在位）");
+    println!("audit-v1 PASS（符号主门双通道零命中 + 字节次门合规 + 资产门 dist-v1/v2 零命中+对照在位 + RSDS/pdb 可得性在位）");
     Ok(())
 }
 
@@ -422,6 +627,62 @@ mod tests {
         b[sect + 20..sect + 24].copy_from_slice(&0x200u32.to_le_bytes()); // raw ptr
         b[sect + 36..sect + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
         b
+    }
+
+    /// ⑤ 资产门（M3.5/安全审查①）：合成 dist 树三例——干净过门 / 植入
+    /// capability chunk 必 FAIL / 对照标记缺失必 CONTROL_FAILED。
+    #[test]
+    fn sample5_asset_gate_synthetic_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = dir.path().join("assets");
+        std::fs::create_dir_all(&idx).unwrap();
+        std::fs::write(
+            idx.join("index.js"),
+            b"const p='/api/_/login';const c='/api/nexbea/security/params'",
+        )
+        .unwrap();
+        std::fs::write(
+            idx.join("HomeView-x.js"),
+            b"export default{name:'HomeView'}",
+        )
+        .unwrap();
+        assert!(
+            asset_gate(dir.path(), FORBIDDEN_V1_ASSETS).is_ok(),
+            "干净树必须过 v1 资产门: {:?}",
+            scan_assets(dir.path(), FORBIDDEN_V1_ASSETS)
+        );
+        // 植入 platform chunk（仅文件名不够——扫的是内容字节，模拟 rollup 分块映射引用）
+        std::fs::write(
+            idx.join("HomeView-x.js"),
+            b"import{x}from'./PlatformView-abc.js'",
+        )
+        .unwrap();
+        let bad = asset_gate(dir.path(), FORBIDDEN_V1_ASSETS).unwrap_err();
+        assert!(bad.iter().any(|h| h.needle == "PlatformView"), "{bad:?}");
+        // 植入 v2 也禁的 auto API 路径
+        std::fs::write(idx.join("menu.js"), b"u='/api/nexbea/auto/listeners'").unwrap();
+        let bad2 = asset_gate(dir.path(), FORBIDDEN_V2_ASSETS).unwrap_err();
+        assert!(
+            bad2.iter().any(|h| h.needle == "/api/nexbea/auto/"),
+            "{bad2:?}"
+        );
+        // v2 禁表不含 fee/bridge（v2 合法能力）
+        std::fs::write(
+            idx.join("fee.js"),
+            b"d='/api/nexbea/fee/disclosure';v='/fee/verify'",
+        )
+        .unwrap();
+        std::fs::remove_file(idx.join("menu.js")).unwrap();
+        std::fs::remove_file(idx.join("HomeView-x.js")).unwrap();
+        assert!(asset_gate(dir.path(), FORBIDDEN_V2_ASSETS).is_ok());
+        let v1_again = asset_gate(dir.path(), FORBIDDEN_V1_ASSETS).unwrap_err();
+        assert!(
+            v1_again.iter().any(|h| h.needle == "/fee/verify"),
+            "v1 必须禁 fee 自证路径: {v1_again:?}"
+        );
+        // 对照门：缺标记 = 报错（反恒绿）
+        let miss = control_gate(dir.path(), &["/fee/verify", "NOT-IN-TREE"]);
+        assert_eq!(miss.unwrap_err(), vec!["NOT-IN-TREE".to_string()]);
     }
 
     #[test]

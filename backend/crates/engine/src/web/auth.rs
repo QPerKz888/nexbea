@@ -132,7 +132,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
                 e.user_agent = ua.clone();
                 e.reason = Some("not_in_login_allow_cidrs".into());
                 e.http_status = Some(403);
-                st.audit.emit(e);
+                st.audit.emit(e).await;
             }
             return Err(ApiError::forbidden("login denied"));
         }
@@ -150,7 +150,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
         e.user_agent = ua.clone();
         e.reason = Some("bucket_denied".into());
         e.http_status = Some(429);
-        st.audit.emit(e);
+        st.audit.emit(e).await;
         return Err(ApiError::with_retry(
             StatusCode::TOO_MANY_REQUESTS,
             "too many requests",
@@ -287,7 +287,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
                 .into(),
             );
             e.http_status = Some(401);
-            st.audit.emit(e);
+            st.audit.emit(e).await;
             // §7.2-② 窗口失败含验证码失败（outcome 集合口径），burst 判定同点执行
             apply_login_burst(&st, &interaction_id, &ip, now).await?;
             return Ok(invalid_credentials_response());
@@ -358,7 +358,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
                 ce.source_ip = Some(ip.clone());
                 ce.user_agent = ua.clone();
                 ce.reason = Some("account_streak_threshold".into());
-                st.audit.emit(ce);
+                st.audit.emit(ce).await;
             }
 
             if let Some(entered) = &t.entered_lock {
@@ -379,7 +379,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
                     .to_string(),
                 );
                 e.http_status = Some(423);
-                st.audit.emit(e);
+                st.audit.emit(e).await;
                 if entered.capped {
                     emit_lockout_capped_dedup(&st, now, u).await?;
                 }
@@ -511,7 +511,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
                 } else {
                     401
                 });
-                st.audit.emit(e);
+                st.audit.emit(e).await;
                 // 参数表 #10：连错 3 ⇒ 计 1 次密码失败 + 锁 10min（密码态
                 // 机同步推一格；已有更长自动锁取更长窗——永不缩短锁定）。
                 if ns >= crate::security::totp::TOTP_FAIL_STREAK_LIMIT {
@@ -560,7 +560,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
                         .to_string(),
                     );
                     le.http_status = Some(423);
-                    st.audit.emit(le);
+                    st.audit.emit(le).await;
                     emit_login_fail(&st, &interaction_id, &ip, &ua, "totp_fail", 423, Some(&u))
                         .await;
                     let secs =
@@ -626,7 +626,7 @@ pub async fn login(State(st): State<AppState>, req: Request) -> ApiResult<Respon
         e.reason = Some("recovery_used".into());
     }
     e.http_status = Some(200);
-    st.audit.emit(e);
+    st.audit.emit(e).await;
 
     // 登录成功不改变全局门（解除仅由速率衰减驱动，§7.2-③）。
     Ok(Json(json!({ "token": token, "renew_hint": RENEW_HEADER })).into_response())
@@ -655,7 +655,7 @@ async fn emit_login_fail(
         e.actor_id = Some(u.id.clone());
         e.actor_name = Some(u.username.clone());
     }
-    st.audit.emit(e);
+    st.audit.emit(e).await;
 }
 
 async fn emit_lockout_capped_dedup(
@@ -685,7 +685,7 @@ async fn emit_lockout_capped_dedup(
         e.actor_id = Some(u.id.clone());
         e.actor_name = Some(u.username.clone());
         e.diff_after = Some(json!({ "generation": u.lock_generation, "capped": true }).to_string());
-        st.audit.emit(e);
+        st.audit.emit(e).await;
     }
     Ok(())
 }
@@ -715,7 +715,7 @@ async fn apply_login_burst(
         e.target_type = Some("ip".into());
         e.target_id = Some(ip.to_string());
         e.reason = Some("login_burst".into());
-        st.audit.emit(e);
+        st.audit.emit(e).await;
     }
     Ok(())
 }
@@ -783,7 +783,7 @@ async fn emit_global_evt(st: &AppState, now: i64, evt: Option<GlobalGateEvent>) 
     };
     let mut e = AuditEvent::new(now, uuid::Uuid::now_v7().to_string(), ty, res_result(evt));
     e.reason = Some(res.into());
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     let _ = ty;
     Ok(())
 }
@@ -815,7 +815,7 @@ pub async fn captcha_get(State(st): State<AppState>, req: Request) -> ApiResult<
             );
             e.source_ip = Some(ip);
             e.target_id = Some("captcha".into());
-            st.audit.emit(e);
+            st.audit.emit(e).await;
             return Err(ApiError::forbidden("login denied"));
         }
     }
@@ -876,7 +876,7 @@ pub async fn require_auth(State(st): State<AppState>, mut req: Request, next: Ne
         e.actor_name = Some(user.username.clone());
         e.reason = Some("epoch_mismatch".into());
         e.http_status = Some(401);
-        st.audit.emit(e);
+        st.audit.emit(e).await;
         return ApiError::unauthorized("session revoked").into_response();
     }
 
@@ -951,7 +951,7 @@ pub async fn logout(
     );
     e.actor_id = Some(user.uid.clone());
     e.actor_name = Some(user.username.clone());
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({ "message": "ok" })))
 }
 
@@ -1014,7 +1014,7 @@ pub async fn changepassword(
     e.diff_after = Some(crate::audit::diff::redacted_json(
         &json!({ "password": "changed" }),
     ));
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({ "message": "ok" })))
 }
 

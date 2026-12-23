@@ -108,6 +108,8 @@ fn owner(ev: EventType) -> &'static str {
         FeeRateClamped => "tests/fee_arithmetic.rs#t5_inv3_clamp_at_attach",
         #[cfg(any(feature = "v2", feature = "platform"))]
         FeeChannelDiffMismatch => "tests/fee_channel.rs#diff_pause_freezes_and_retarget_recovers",
+        #[cfg(any(feature = "v2", feature = "platform"))]
+        FeeDiffSwallowSuspect => "src/fee/mod.rs#note_diff_swallow_suspect",
         #[cfg(feature = "platform")]
         FeeConfigPublish => {
             "tests/fee_config_server.rs#reload_keeps_old_on_invalid_and_publish_emits_active"
@@ -126,6 +128,8 @@ fn owner(ev: EventType) -> &'static str {
         AutoListenerStop => "tests/auto_panel_api.rs#lifecycle_start_stop_failed_and_retry",
         #[cfg(feature = "platform")]
         AutoFailover => "tests/auto_failover.rs#runtime_pool_death_cooldown_switch_conserves",
+        #[cfg(feature = "platform")]
+        ReportTokenChange => "tests/ledger_api.rs#report_token_admission_issue_gate_and_revoke",
     }
 }
 
@@ -201,11 +205,13 @@ fn all_variants() -> Vec<(&'static str, EventType)> {
             "fee_channel_diff_mismatch",
             EventType::FeeChannelDiffMismatch,
         ),
+        ("fee_diff_swallow_suspect", EventType::FeeDiffSwallowSuspect),
     ]);
     #[cfg(feature = "platform")]
     v.extend([
         ("fee_config_publish", EventType::FeeConfigPublish),
         ("fee_config_rollback", EventType::FeeConfigRollback),
+        ("report_token_change", EventType::ReportTokenChange),
         ("auto_listener_create", EventType::AutoListenerCreate),
         ("auto_listener_update", EventType::AutoListenerUpdate),
         ("auto_listener_start", EventType::AutoListenerStart),
@@ -245,9 +251,9 @@ fn every_event_has_owner_pointing_to_real_artifact() {
 fn track_event_count_snapshot() {
     let n = all_variants().len();
     #[cfg(feature = "platform")]
-    assert_eq!(n, 55, "platform 轨道事件数");
+    assert_eq!(n, 57, "platform 轨道事件数");
     #[cfg(all(feature = "v2", not(feature = "platform")))]
-    assert_eq!(n, 48, "v2 轨道事件数");
+    assert_eq!(n, 49, "v2 轨道事件数");
     #[cfg(feature = "v1")]
     assert_eq!(n, 41, "v1 轨道事件数");
 }

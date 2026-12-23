@@ -23,13 +23,14 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::audit::{AuditEvent, EventType, ResultKind};
+use crate::audit::{AuditEvent, EventType, ResultKind, Severity};
 use crate::platform::config_file::{CoinEntry, FeeConfigFile};
 use crate::platform::ledger::{self, LedgerFilter, MAX_ROWS_PER_BATCH};
 use crate::platform::pending;
 use crate::platform::publish::{
     self, PublishRejected, SOURCE_EDIT, SOURCE_RELOAD, SOURCE_ROLLBACK,
 };
+use crate::platform::tokens;
 use crate::platform::validator::{self, ValidationIssue};
 use crate::platform::PlatformRuntime;
 use crate::web::auth::AuthedUser;
@@ -75,6 +76,16 @@ pub fn admin_routes() -> Router<AppState> {
         .route(
             "/api/nexbea/platform/pending-coins/{coin}/dismiss",
             post(pending_dismiss),
+        )
+        // §4.7 注册制 report_token（F6：fee-report 基础准入；签发/列表/吊销）
+        .route(
+            "/api/nexbea/platform/report-token",
+            post(report_token_issue),
+        )
+        .route("/api/nexbea/platform/report-tokens", get(report_token_list))
+        .route(
+            "/api/nexbea/platform/report-token/{hash8}/revoke",
+            post(report_token_revoke),
         )
 }
 
@@ -281,8 +292,14 @@ struct ReportReq {
 }
 
 /// `POST /v1/fee-report`（§4.4/§4.7；6/min/IP；batch_id 幂等）。
+/// **准入（F6，§4.7 注册制 report_token）**：`X-Report-Token` 头。注册表
+/// 已有有效 token ⇒ 必须携带且命中有效 token（否则 401 同构拒收，防第三方
+/// 灌伪造 device 行）；命中后台账 `engine_id`=绑定实例（对账可指认）。
+/// 注册表为空 ⇒ 维持 §4.7 前段「不可信遥测」语义（匿名入账、source 面板
+/// 标注）——签发第一枚 token 即整体切换到 fail-closed 准入。
 async fn fee_report(
     State(st): State<AppState>,
+    headers: HeaderMap,
     peer: MaybePeer,
     body: JsonBody<ReportReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -295,6 +312,37 @@ async fn fee_report(
             deny.retry_after_secs,
         ));
     }
+    // report_token 准入（先于结构闸：无准入=整批不落库，与 400 拒整批同构
+    // 不给探测者差分信息；401 body 与「缺 batch_id」等格式错一致粒度）
+    let presented = headers
+        .get("x-report-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let engine_id: Option<String> = {
+        let db = rt.db.clone();
+        let (reg_active, bound) = db
+            .send(move |conn| {
+                let active = tokens::has_active(conn)?;
+                let bound = match presented.as_deref() {
+                    Some(p) => tokens::verify(conn, p)?,
+                    None => None,
+                };
+                Ok::<_, anyhow::Error>((active, bound))
+            })
+            .await
+            .map_err(ApiError::internal)?;
+        if reg_active {
+            let Some(bound) = bound else {
+                // 同构 401（不区分「未带/带错/token 已吊销」=无枚举面）
+                return Err(ApiError::unauthorized("unauthorized"));
+            };
+            Some(bound)
+        } else {
+            // 注册表空 ⇒ 匿名遥测档（engine_id=anon，见 ledger::ingest_report）
+            None
+        }
+    };
     let body = body.0;
     if !ledger::batch_id_ok(&body.batch_id) {
         return Err(ApiError::bad("batch_id 非法"));
@@ -320,7 +368,7 @@ async fn fee_report(
     let now = st.now_ms();
     let outcome = rt
         .db
-        .send(move |c| ledger::ingest_report(c, &batch, None, &rows, now))
+        .send(move |c| ledger::ingest_report(c, &batch, engine_id.as_deref(), &rows, now))
         .await
         .map_err(ApiError::internal)?;
     // 对账缺口（§4.7）：同 batch_id 报来不同行数=客户端 bug/篡改信号 ⇒
@@ -337,7 +385,7 @@ async fn fee_report(
         e.target_id = Some(body.batch_id.clone());
         e.reason = Some("batch_rows_count_mismatch".into());
         e.severity = crate::audit::Severity::High;
-        st.audit.emit(e);
+        st.audit.emit(e).await;
     }
     Ok(Json(match outcome {
         ledger::Ingest::Inserted { rows } => json!({ "ok": true, "inserted": rows }),
@@ -599,7 +647,7 @@ async fn publish_edit(
     }))
     .ok();
     e.http_status = Some(200);
-    rt.audit.emit(e);
+    rt.audit.emit(e).await;
     Ok(publish::PublishOutcome {
         version: prepared.version,
         updated_at: prepared.updated_at,
@@ -869,7 +917,7 @@ async fn do_reload(
     e.diff_before = Some(json!({ "version": cur.version }).to_string());
     e.diff_after =
         Some(json!({ "version": disk.version, "updated_at": disk.updated_at }).to_string());
-    rt.audit.emit(e);
+    rt.audit.emit(e).await;
     if emit_active {
         // 发布动作与生效状态分列两条（§7.6 fee_config_publish=操作面，
         // fee_config_active=状态面；T13 全枚举：publish 变体的唯一产线路径）。
@@ -884,7 +932,7 @@ async fn do_reload(
         p.target_type = Some("fee_config".into());
         p.diff_after = Some(json!({ "version": disk.version }).to_string());
         p.severity = crate::audit::Severity::High;
-        rt.audit.emit(p);
+        rt.audit.emit(p).await;
         let mut a = AuditEvent::new(
             now,
             interaction,
@@ -895,7 +943,7 @@ async fn do_reload(
         a.actor_name = Some(actor.username.clone());
         a.target_type = Some("fee_config".into());
         a.diff_after = Some(json!({ "version": disk.version }).to_string());
-        rt.audit.emit(a);
+        rt.audit.emit(a).await;
     }
     Ok(Json(
         json!({ "ok": true, "version": disk.version, "updated_at": disk.updated_at }),
@@ -978,7 +1026,7 @@ async fn rollback(
                 "note": "确认句=面板二次确认对话框（服务端不重放句柄校验，回滚不改钱包）" })
         .to_string(),
     );
-    rt.audit.emit(e);
+    rt.audit.emit(e).await;
     Ok(Json(
         json!({ "ok": true, "rolled_back_to": v, "version": prepared.version }),
     ))
@@ -1012,6 +1060,114 @@ async fn pending_dismiss(
     e.actor_name = Some(actor.username.clone());
     e.target_type = Some("pending_coin".into());
     e.target_id = Some(coin);
-    rt.audit.emit(e);
+    rt.audit.emit(e).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// —————————————————————— report_token 准入签发（§4.7，F6）——————————————————————
+
+#[derive(Debug, Deserialize)]
+struct ReportTokenIssueReq {
+    /// 绑定实例（instance_hint/哈希；engine 侧 `[fee] instance` 同源字符串）。
+    #[serde(default)]
+    instance: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// `POST /api/nexbea/platform/report-token`——签发（明文**仅本次响应出现**，
+/// 库内只存 SHA-256；high 审计=准入凭据签发必可追）。
+async fn report_token_issue(
+    State(st): State<AppState>,
+    axum::Extension(actor): axum::Extension<AuthedUser>,
+    body: JsonBody<ReportTokenIssueReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let rt = pf(&st)?;
+    let instance = body.0.instance.trim().to_string();
+    if instance.is_empty() || instance.len() > 128 {
+        return Err(ApiError::bad("instance 必填（≤128B，绑定实例哈希/标识）"));
+    }
+    let label = body
+        .0
+        .label
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .filter(|l| l.len() <= 200);
+    let now = st.now_ms();
+    let (plain, hash) = {
+        let (inst2, lbl2) = (instance.clone(), label.clone());
+        rt.db
+            .send(move |c| tokens::issue(c, &inst2, lbl2.as_deref(), now))
+            .await
+            .map_err(ApiError::internal)?
+    };
+    let mut e = AuditEvent::new(
+        now,
+        uuid::Uuid::now_v7().to_string(),
+        EventType::ReportTokenChange,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(actor.uid.clone());
+    e.actor_name = Some(actor.username.clone());
+    e.target_type = Some("report_token".into());
+    e.target_id = Some(hash.chars().take(8).collect());
+    e.reason = Some("issue".into());
+    e.diff_after = Some(crate::audit::diff::redacted_json(&json!({
+        "instance": instance, "label": label,
+    })));
+    e.severity = Severity::High;
+    rt.audit.emit(e).await;
+    Ok(Json(json!({
+        "token": plain,
+        "hash8": hash.chars().take(8).collect::<String>(),
+        "instance": instance,
+        "note": "明文仅此一次；配到 engine proxy.toml [fee] report_token",
+    })))
+}
+
+/// `GET /api/nexbea/platform/report-tokens`——列表（只出指纹，不出明文）。
+async fn report_token_list(
+    State(st): State<AppState>,
+    axum::Extension(_actor): axum::Extension<AuthedUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let rt = pf(&st)?;
+    let rows = rt
+        .db
+        .send(|c| tokens::list(c))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "tokens": rows })))
+}
+
+/// `POST /api/nexbea/platform/report-token/{hash8}/revoke`——吊销。
+async fn report_token_revoke(
+    State(st): State<AppState>,
+    axum::Extension(actor): axum::Extension<AuthedUser>,
+    AxPath(hash8): AxPath<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let rt = pf(&st)?;
+    let now = st.now_ms();
+    let hash8_for_db = hash8.clone();
+    let done = rt
+        .db
+        .send(move |c| tokens::revoke(c, &hash8_for_db, now))
+        .await
+        .map_err(ApiError::internal)?;
+    if !done {
+        return Err(ApiError::not_found());
+    }
+    let mut e = AuditEvent::new(
+        now,
+        uuid::Uuid::now_v7().to_string(),
+        EventType::ReportTokenChange,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(actor.uid.clone());
+    e.actor_name = Some(actor.username.clone());
+    e.target_type = Some("report_token".into());
+    e.target_id = Some(hash8);
+    e.reason = Some("revoke".into());
+    e.severity = Severity::High;
+    rt.audit.emit(e).await;
     Ok(Json(json!({ "ok": true })))
 }

@@ -8,6 +8,8 @@
 pub mod bridge;
 #[cfg(feature = "v2")]
 pub mod fee;
+/// §8.2 保名兼容子集（日志族/聚合观测/系统盘/cert 别名/ratio 410；全构建）。
+pub mod legacy;
 pub mod ports;
 // 平台管理/下发面不在此处：处理器与路由装配位于 `crate::platform::api`
 // （§4 整目录 cfg；router.rs 经 crate::platform::api::{public_routes, admin_routes}）。

@@ -350,14 +350,16 @@ impl Session {
             crate::fee::channel::PauseTransition::Entered { reason } => (true, reason),
             crate::fee::channel::PauseTransition::Exited => (false, "resumed"),
         };
-        access.note_channel_pause(
-            &self.spec.server_id,
-            &sf.ctx.user_fee_username,
-            sf.ctx.user_bps,
-            sf.ctx.dev_bps,
-            entered,
-            reason,
-        );
+        access
+            .note_channel_pause(
+                &self.spec.server_id,
+                &sf.ctx.user_fee_username,
+                sf.ctx.user_bps,
+                sf.ctx.dev_bps,
+                entered,
+                reason,
+            )
+            .await;
     }
 
     /// 提交路由决策（§3.3 route_next + 注 2 换身份不改 job + 注 5 d_fee 本地校验）。
@@ -488,6 +490,8 @@ impl Session {
 
     /// 池帧归属嗅探（注 5 唯一实现点）：窗口内 set_difficulty/set_extranonce
     /// 归 fee 域并吞帧；返回 true=吞帧（不转发矿工、结束本帧处理）。
+    /// F5：被吞帧若为 raise 形状（d>d_miner=唯一坑矿工方向）⇒ 观测上报
+    /// （计数+high 审计；归属规则与吞帧行为本身不变——红线⑤/T16 时序钉）。
     #[cfg(feature = "v2")]
     async fn fee_sniff_pool_frame(&mut self, msg: &Msg) -> bool {
         let Some(mut sf) = self.fee.take() else {
@@ -497,10 +501,14 @@ impl Session {
         let in_window = sf.chan.awaiting_fee_diff;
         let mut swallowed = false;
         let mut miner_diff: Option<f64> = None;
+        let mut swallowed_d: Option<f64> = None;
         if let Some(d) = msg.set_difficulty() {
             match sf.chan.on_set_difficulty(d, in_window) {
                 Some(dm) => miner_diff = Some(dm),
-                None => swallowed = true,
+                None => {
+                    swallowed = true;
+                    swallowed_d = Some(d);
+                }
             }
         } else if msg.method() == Some("mining.set_extranonce") {
             swallowed = !sf.chan.on_set_extranonce(in_window);
@@ -510,6 +518,16 @@ impl Session {
         } else {
             self.fee = Some(sf);
             return false;
+        }
+        if sf.chan.swallowed_raise {
+            sf.chan.swallowed_raise = false;
+            if let (Some(access), Some(d)) = (self.deps.fee.clone(), swallowed_d) {
+                access.note_diff_swallow_suspect(
+                    &self.spec.server_id,
+                    &sf.ctx.user_fee_username,
+                    d,
+                );
+            }
         }
         self.fee_pause_transition(&mut sf).await;
         self.fee = Some(sf);
@@ -812,8 +830,48 @@ impl Session {
         if !self.failover().await {
             return false; // 全灭：failover 内已发标准错误帧
         }
-        self.replay_queue.push_back(line);
+        // 守恒红线：本帧若为 submit（failover 的 flush 已对 forward_pending/routed
+        // 发过丢失回执）或「待补 ack 的最新握手帧」（begin_replay 重放+改写覆盖），
+        // 重新入队=同请求第二条回执；仅无回执映射的透传帧续投新连接。
+        if !self.frame_settled(&line) {
+            self.replay_queue.push_back(line);
+        }
         true
+    }
+
+    /// 「本帧在本会话生命周期内已获或将获唯一诚实回执」判据（守恒不变量，
+    /// 模块头）：所有 `mining.submit` 在入队前必已登记 forward_pending（原始 id）
+    /// 或 fee.routed（路由内部 id）——failover 的两个 flush 对其逐条回执并清映射；
+    /// 待补 ack 的最新 subscribe/authorize 由 begin_replay 重放 + `on_replay_ack`
+    /// id 改写补发。其余帧（其他方法/非 JSON/无 id/更早 re-sub/re-auth）无任何
+    /// 回执映射，透明重发不产生第二条回执。
+    fn frame_settled(&self, frame: &Bytes) -> bool {
+        let Ok(m) = Msg::parse(frame.clone()) else {
+            return false;
+        };
+        match m.method() {
+            Some("mining.submit") => true,
+            Some("mining.subscribe") => {
+                self.awaiting_sub_ack && m.id().as_ref() == self.miner_sub_id.as_ref()
+            }
+            Some("mining.authorize") => {
+                self.awaiting_auth_ack && m.id().as_ref() == self.miner_auth_id.as_ref()
+            }
+            _ => false,
+        }
+    }
+
+    /// 丢弃重放队列中「已定回执」的帧（`frame_settled`），其余保序保留。
+    fn drop_settled_queued_frames(&mut self) {
+        let n = self.replay_queue.len();
+        for _ in 0..n {
+            let Some(frame) = self.replay_queue.pop_front() else {
+                break;
+            };
+            if !self.frame_settled(&frame) {
+                self.replay_queue.push_back(frame);
+            }
+        }
     }
 
     async fn local_reject_share(&mut self, id: &Id, reason: &'static str) {
@@ -845,12 +903,13 @@ impl Session {
             let frame = error_reply(Some(id), 24, "authorize denied", "invalid username");
             let _ = self.write_down(&frame).await;
         }
-        // §7.5「非法 20/10min ⇒ 软封」：IP 维度违规窗在端口状态（server.rs），
-        // 到阈值落 bans 行 + 审计 + softban 计数（此处仅记录单次违规，跨会话聚合）。
+        // §7.5/#20「非法 20/10min ⇒ 软封 15min」：检测窗与封禁时长解耦
+        //（安全审查修复；此前 softban_secs 一个值两用且审计文案硬编码 10min）。
         let ip = self.peer.to_string();
         let port = self.spec.port as i32;
         let now = self.now_ms();
-        let window_ms = self.deps.cfg.softban_secs;
+        let window_ms = self.deps.cfg.softban_window_ms;
+        let ban_ms = self.deps.cfg.authorize_invalid_ban_ms;
         let threshold_per_window = 20i64;
         let db = self.deps.db.clone();
         let audit = self.deps.audit.clone();
@@ -865,6 +924,7 @@ impl Session {
                         port,
                         now,
                         window_ms,
+                        ban_ms,
                         threshold_per_window,
                     )
                 })
@@ -874,9 +934,13 @@ impl Session {
                 guards.softban.fetch_add(1, Ordering::Relaxed);
                 let mut e =
                     AuditEvent::new(now, iid, EventType::AuthorizeInvalidBan, ResultKind::Denied);
-                e.reason = Some("authorize_invalid x20/10min -> softban 10min".into());
+                e.reason = Some(format!(
+                    "authorize_invalid x20/{}min -> softban {}min",
+                    window_ms / 60_000,
+                    ban_ms / 60_000
+                ));
                 e.severity = Severity::Medium;
-                audit.emit(e);
+                audit.emit(e).await;
             }
         });
     }
@@ -1209,6 +1273,15 @@ impl Session {
         self.session_diff = None;
         self.forward_pending.clear();
         self.proxy_pending.clear();
+        // 守恒红线（安全审查②）：重放队列里此刻仍在的 submit 帧——原始 id 版已入
+        // forward_pending、路由帧（代理内部 id）已入 fee.routed——上方两个 flush
+        // 已对它们逐条发过唯一一次诚实丢失回执；最新 subscribe/authorize（awaiting
+        // 旗标在位）将由 begin_replay 重放并以 id 改写补发。若继续留在队列中于
+        // 重连后重发新池 = 矿工先收 lost 回执后又见同一请求的池响应（二次故障
+        // 切换双回执），路由份额还会计入 routed_rejected 而池可能实际入账（披露
+        // 两列失真）。丢弃这些「已定回执」帧；无回执映射的透传帧（其他方法/无
+        // id/更早的 re-sub/re-auth）保留继续透明重发。
+        self.drop_settled_queued_frames();
         if let Some(w) = &self.worker {
             w.dc.fetch_add(1, Ordering::Relaxed);
         }

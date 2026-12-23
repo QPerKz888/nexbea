@@ -74,6 +74,7 @@ async fn stack() -> (TestApp, String, Arc<nexbea::fee::FeeAccess>) {
             poll_interval_ms: 600_000,
             grace_ms: 7 * 86_400_000,
             pinned_pubkeys: vec![rt.signing.pubkey_b64.clone()],
+            report_token: None,
         })
         .await;
     let uid = app.seed_admin("root", "Sup3rSecret!pw").await;

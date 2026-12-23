@@ -257,6 +257,67 @@ async fn v1_route_surface_negative_samples() {
             )
             .await;
         assert_eq!(ok.status, 201, "带确认句放行，实际 {}", ok.body_str());
+        // F1（安全审查）回归钉①：钱包写路由整体在 require_auth 层内——
+        // 无 token 的写尝试必须被拒（401；绝不允许 2xx 落库）。
+        let anon = app
+            .call(
+                axum::http::Method::POST,
+                "/api/wallet/new",
+                &json!({ "id": "w-evil", "server_id": "s1", "addr": "0xEV1L", "fee_bps": 0, "enabled": 1 }).to_string(),
+                None,
+                "127.0.0.1",
+            )
+            .await;
+        assert_eq!(
+            anon.status, 401,
+            "未认证 wallet_new 必须 401，实际 {}",
+            anon.status
+        );
+        let anon_del = app
+            .call(
+                axum::http::Method::DELETE,
+                "/api/wallet/w1",
+                "",
+                None,
+                "127.0.0.1",
+            )
+            .await;
+        assert_eq!(anon_del.status, 401, "未认证 wallet_delete 必须 401");
+        // F1 回归钉②：生效行（w1: fee_bps=100/enabled=1）改抽水去向 addr ⇒
+        // 即便费率不上调也必须走手打确认句（此前可静默换钱包=最高 2000bps
+        // 抽水去向劫持）。缺句 ⇒ 422；带句 ⇒ 200。
+        let evil = app
+            .put_authorized(
+                "/api/wallet/w1",
+                &json!({ "id": "w1", "server_id": "s1", "addr": "0xEV1L", "fee_bps": 100, "enabled": 1 }).to_string(),
+                &token,
+                "127.0.0.1",
+            )
+            .await;
+        assert_eq!(
+            evil.status,
+            422,
+            "改 addr 缺确认句必须 422，实际 {}",
+            evil.body_str()
+        );
+        let legal = app
+            .put_authorized(
+                "/api/wallet/w1",
+                &json!({
+                    "id": "w1", "server_id": "s1", "addr": "0xLeg1t", "fee_bps": 100, "enabled": 1,
+                    "confirm_text": "我确认对本端口矿工启用 100 bps 费率"
+                })
+                .to_string(),
+                &token,
+                "127.0.0.1",
+            )
+            .await;
+        assert_eq!(
+            legal.status,
+            200,
+            "改 addr 带确认句放行，实际 {}",
+            legal.body_str()
+        );
         // M4.1 语义收紧后 verify 走真实判据：需挂 fee 句柄 + servers 行存在，
         // 未知 (wallet,worker) 回 200 诚实空态（T19-⑥ 同源）。
         // 注：本分支在 v1 构建**运行时**不执行，但整文件三轨都编译 ⇒
@@ -334,6 +395,14 @@ async fn v1_route_surface_negative_samples() {
             )
             .await;
         assert_eq!(r.status, 405, "v1 无钱包写路由");
+        // F1（安全审查）：v1 匿名写尝试同样被闸在认证面（require_auth 401 或
+        // 方法集缺失 405）；两轨共同底线=**绝非 2xx**。
+        let anon = app.post("/api/wallet/new", "{}", "127.0.0.1").await;
+        assert!(
+            anon.status == 401 || anon.status == 405,
+            "v1 匿名钱包写必须 401/405，实际 {}",
+            anon.status
+        );
         let r2 = app
             .call(
                 axum::http::Method::PUT,

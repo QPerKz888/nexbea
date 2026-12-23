@@ -433,7 +433,7 @@ pub async fn bans_add(
     e.diff_after = Some(crate::audit::diff::redacted_json(&json!({
         "ban_id": id, "permanent": req.minutes.unwrap_or(0) <= 0
     })));
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({ "id": id, "message": "ok" })))
 }
 
@@ -461,7 +461,7 @@ pub async fn bans_delete(
     e.actor_name = Some(user.username.clone());
     e.target_type = Some("ban".into());
     e.target_id = Some(id.to_string());
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({ "message": "ok" })))
 }
 
@@ -486,6 +486,172 @@ mod tests {
         assert!(sql.ends_with("LIMIT ?4"), "{sql}");
         assert_eq!(vals.len(), 3); // cursor + event + before（limit 由调用方追加）
     }
+}
+
+// ——————————————————————————————— 锁定态（§8.3 lockout 组；§7.2/D17 双入口）———————————————————————————————
+//
+// §7.2/D17：永久锁/推进锁**只能**由 ① 本机 CLI 或 ② 已认证面板 + 当前口令 触达
+// ——本组端点即入口 ② 的实装（此前 CLI 单腿）。require_auth 不在登录锁上设卡
+// （锁只 gate 登录，§7.2 Locked 状态机），因此被锁管理员的存活 JWT + 当前口令
+// 可自助解锁；口令复核失败=401，任何情况下都不降级为免口令解锁。
+
+use crate::db::query::users as qusers;
+
+/// `GET /api/nexbea/security/lockout/{username}`：锁定剩余/档位/计数只读投影
+/// （面板「安全」页数据源；与登录 423 同 `is_locked` 口径，零敏感数据）。
+pub async fn lockout_get(
+    State(st): State<AppState>,
+    axum::Extension(_u): axum::Extension<AuthedUser>,
+    Path(username): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = st
+        .db
+        .send(move |conn| qusers::find_by_username(conn, &username))
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::not_found)?;
+    let now = st.now_ms();
+    Ok(Json(json!({
+        "username": user.username,
+        "locked": user.is_locked(now),
+        "permanent": user.is_permanently_locked(),
+        "locked_until_ms": user.locked_until_ms,
+        "remaining_secs": user.lock_retry_after_secs(now),
+        "generation": user.lock_generation,
+        "failed_count": user.failed_count,
+    })))
+}
+
+/// 锁定操作的当前口令复核（totp_disable 同构：拆除/推进安全状态必须证明
+/// 第一因子在手——被盗 JWT 无法远程解锁或推进永久锁，§7.2/D17 防 DoS 边界）。
+async fn verify_current_password(st: &AppState, uid: &str, password: &str) -> ApiResult<()> {
+    let uid = uid.to_string();
+    let hash = st
+        .db
+        .send(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT password_hash FROM nexbea_users WHERE id=?1",
+                    rusqlite::params![uid],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok())
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    let ok = hash
+        .as_deref()
+        .map(|h| argon::verify_password(h, password))
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized("口令错误"))
+    }
+}
+
+/// 解析解锁/锁定目标（省略=当前操作账号；本期单管理员二者同体）。
+async fn resolve_target(
+    st: &AppState,
+    raw: &str,
+    fallback: &str,
+) -> ApiResult<crate::models::user::NexUser> {
+    let name = raw.trim();
+    let name = if name.is_empty() {
+        fallback.to_string()
+    } else {
+        name.to_string()
+    };
+    st.db
+        .send(move |conn| qusers::find_by_username(conn, &name))
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::not_found)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LockoutClearBody {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+/// `POST /api/nexbea/security/lockout/clear {username,password}`：管理员自助解锁
+/// （§8.3；须当前口令+审计）。覆盖自动升档锁与永久锁（`clear_lock` 与 CLI
+/// reset 路径同语义：locked_until=NULL + 计数/档位清零）。
+pub async fn lockout_clear(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+    JsonBody(b): JsonBody<LockoutClearBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    verify_current_password(&st, &u.uid, &b.password).await?;
+    let target = resolve_target(&st, &b.username, &u.username).await?;
+    let now = st.now_ms();
+    let tid = target.id.clone();
+    st.db
+        .send(move |conn| qusers::clear_lock(conn, &tid))
+        .await
+        .map_err(ApiError::internal)?;
+    let mut e = AuditEvent::new(
+        now,
+        uuid::Uuid::now_v7().to_string(),
+        EventType::ConfigRefresh,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(u.uid.clone());
+    e.actor_name = Some(u.username.clone());
+    e.target_type = Some("user_lockout".into());
+    e.target_id = Some(target.username.clone());
+    e.diff_before = Some(crate::audit::diff::redacted_json(&json!({
+        "locked_until_ms": target.locked_until_ms,
+        "permanent": target.is_permanently_locked(),
+        "generation": target.lock_generation,
+        "failed_count": target.failed_count,
+    })));
+    e.diff_after = Some(json!({"locked": false}).to_string());
+    e.reason = Some("panel_lockout_clear via=current_password".into());
+    e.severity = crate::audit::Severity::High;
+    st.audit.emit(e).await;
+    Ok(Json(json!({ "ok": true, "username": target.username })))
+}
+
+/// `POST /api/nexbea/security/lockout/lock {username,password}`：面板「锁定至
+/// 重置」（§7.2-b：须当前口令，审计 `lockout_created{via="manual"}`）。
+/// `/api/nexbea/security/params` 的 `permanent_lock_via=
+/// ["cli","panel_with_current_password"]` 由本端点+CLI `nexbea lock` 双腿兑现。
+pub async fn lockout_lock(
+    State(st): State<AppState>,
+    axum::Extension(u): axum::Extension<AuthedUser>,
+    JsonBody(b): JsonBody<LockoutClearBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    verify_current_password(&st, &u.uid, &b.password).await?;
+    let target = resolve_target(&st, &b.username, &u.username).await?;
+    let now = st.now_ms();
+    let tid = target.id.clone();
+    st.db
+        .send(move |conn| qusers::set_permanent_lock(conn, &tid))
+        .await
+        .map_err(ApiError::internal)?;
+    let mut e = AuditEvent::new(
+        now,
+        uuid::Uuid::now_v7().to_string(),
+        EventType::LockoutCreated,
+        ResultKind::Success,
+    );
+    e.actor_id = Some(u.uid.clone());
+    e.actor_name = Some(u.username.clone());
+    e.target_type = Some("user_lockout".into());
+    e.target_id = Some(target.username.clone());
+    e.diff_after = Some(
+        json!({"via": "manual", "permanent": true, "generation": target.lock_generation})
+            .to_string(),
+    );
+    e.severity = crate::audit::Severity::High;
+    st.audit.emit(e).await;
+    Ok(Json(
+        json!({ "ok": true, "username": target.username, "permanent": true }),
+    ))
 }
 
 // ——————————————————————————————— 告警 webhook（§8.2 warning 族去向，M4.8）———————————————————————————————
@@ -577,7 +743,7 @@ pub async fn webhook_set(
         .unwrap_or("");
     e.diff_after = Some(json!({"set": !url.is_empty(), "host": masked}).to_string());
     e.severity = crate::audit::Severity::Medium;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({ "ok": true, "enabled": !url.is_empty() })))
 }
 
@@ -711,7 +877,7 @@ pub async fn totp_enable(
     e.actor_id = Some(u.uid.clone());
     e.actor_name = Some(u.username.clone());
     e.severity = crate::audit::Severity::High;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({
         "ok": true,
         "recovery": "GET /api/nexbea/security/totp/recovery 一次性获取（重发作废旧组）",
@@ -768,7 +934,7 @@ pub async fn totp_disable(
     e.actor_id = Some(u.uid.clone());
     e.actor_name = Some(u.username.clone());
     e.severity = crate::audit::Severity::High;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -812,7 +978,7 @@ pub async fn totp_recovery(
     e.target_type = Some("totp_recovery".into());
     e.reason = Some("reissue_invalidate_old".into());
     e.severity = crate::audit::Severity::Medium;
-    st.audit.emit(e);
+    st.audit.emit(e).await;
     Ok(Json(json!({
         "recovery_codes": codes,
         "note": "一次性展示；再次调用将作废旧组",

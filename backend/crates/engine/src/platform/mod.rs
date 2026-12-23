@@ -10,6 +10,7 @@
 //! - [`publish`]：§4.6 发布流程（version 只增不减 + history 快照 + 统一审计）；
 //! - [`pending`]：§4.4 未上架币聚合；
 //! - [`ledger`]：§4.7 台账（auto_local + engine_report 幂等摄入）；
+//! - [`tokens`]：§4.7 注册制 report_token（fee-report 基础准入，F6）；
 //! - [`api`]：公开 `/v1/*`（免 JWT）+ 管理 `/api/nexbea/platform/*`（JWT+admin）。
 //!
 //! 生效副本 = `ArcSwap<FeeConfigFile>`：下发处理器零锁读、发布即换指针 ⇒
@@ -21,6 +22,7 @@ pub mod ledger;
 pub mod pending;
 pub mod publish;
 pub mod sign;
+pub mod tokens;
 pub mod validator;
 
 use std::path::PathBuf;
@@ -130,7 +132,7 @@ impl PlatformRuntime {
                 })
                 .to_string(),
             );
-            audit.emit(e);
+            audit.emit(e).await;
             cfg = FeeConfigFile::sample();
         }
         let rt = Arc::new(Self {

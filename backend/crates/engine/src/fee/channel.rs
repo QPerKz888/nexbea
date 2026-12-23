@@ -19,6 +19,14 @@
 //!   d_fee=d_miner 保守默认失效走暂停=少收方向；误归矿工 ⇒ fee submit 被池
 //!   拒按注 3 如实回执，无静默。notify 作为关闭界保证每个 job 周期至多一次
 //!   误归属，且 mock 池 per-user 推送用例（T16-⑥⑦）钉死常规时序。
+//! - **误归属方向性观测（安全审查 F5）**：窗口内被吞帧若 `d > d_miner`
+//!   （唯一会把矿工卡在低难度、遭池批量拒 share 的形状），置
+//!   [`ChannelState::swallowed_raise`]——会话层据此发一条 high 审计
+//!   （`fee_channel_diff_mismatch` + 实例计数，面板 fee 面可见），把有界的
+//!   「矿工停在旧难度直到下一次 retarget/notify」变成操作者可见异常。
+//!   归属规则本身不变：转帧给矿工=对矿工下发未经确认的难度（红线⑤，
+//!   T16-⑥ 钉死「矿工可见难度序列不含 fee 域值」），不可用违背红线的方式
+//!   消除有界启发式冲突，只能观测+披露（登记的有界残余=未尽事项如实说明）。
 //!
 //! 暂停（宁少收不批量拒，E4）：`d_fee > d_miner` 或收到 fee 侧
 //! `set_extranonce`（job/nonce 空间与会话不一致）⇒ [`ChannelState::routing_paused`]
@@ -46,6 +54,9 @@ pub struct ChannelState {
     pub d_miner: Option<f64>,
     /// fee 侧 set_extranonce 暂停信号（至下一条 notify）。
     pub extranonce_paused: bool,
+    /// F5 观测位：窗口内吞下过 `d > d_miner` 的 set_difficulty（疑似矿工域
+    /// retarget 被误吞=份额可能被批量拒）。会话层读取后清零，转审计/计数。
+    pub swallowed_raise: bool,
     /// 上一次上报给审计的暂停态（转移检测；None=从未进入过暂停）。
     last_reported_paused: Option<bool>,
 }
@@ -103,6 +114,10 @@ impl ChannelState {
         if in_fee_window {
             self.d_fee = Some(d);
             self.awaiting_fee_diff = false; // 首个窗口帧关闭窗
+                                            // F5 观测：raise 形状的被吞帧是唯一可能批量坑矿工的误判方向
+            if self.d_miner.is_some_and(|m| d > m) {
+                self.swallowed_raise = true;
+            }
             None
         } else {
             self.d_miner = Some(d);
@@ -145,6 +160,7 @@ impl ChannelState {
         self.d_fee = None;
         self.d_miner = None;
         self.extranonce_paused = false;
+        self.swallowed_raise = false;
     }
 }
 

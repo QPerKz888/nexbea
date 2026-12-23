@@ -58,6 +58,9 @@ pub struct FeeRuntimeConfig {
     pub grace_ms: i64,
     /// base64 ed25519 公钥（可多把=轮换期）。
     pub pinned_pubkeys: Vec<String>,
+    /// §4.7 注册制 report_token（platform 面板签发、绑定实例哈希；
+    /// 安全审查 F6：fee-report 上报的基础准入，防灌数据）。
+    pub report_token: Option<String>,
 }
 
 /// 解析后的 pinned 公钥集（key_id hex8 → VerifyingKey）。
@@ -87,13 +90,20 @@ pub struct AttachedFee {
 }
 
 /// 矿工自证命中（§8.3；只由整串精确匹配产生）。
+/// `counters`=**近 24h 窗口值**（§8.3「近 24h 计数」；基线=每小时 ledger tick
+/// 采样的累计快照环，见 [`FeeAccess::window_24h_for`]）；`window_start_ms`=
+/// 基线时刻（如实标注窗口覆盖起点，第三方对账可判时效）。
 #[derive(Debug, Clone)]
 pub struct VerifyHit {
     pub counters: RouterCounters,
+    pub window_start_ms: i64,
     pub user_fee_bps_active: i64,
     pub dev_state: &'static str,
     pub dev_effective_bps: i64,
 }
+
+/// §8.3 近 24h 窗口采样环条目（每小时 ledger tick 追加一条累计快照）。
+type WindowSamples = std::collections::VecDeque<(i64, RouterCounters)>;
 
 /// fee 域装配句柄（AppState/ProxyDeps 共享一份 Arc）。
 pub struct FeeAccess {
@@ -109,11 +119,23 @@ pub struct FeeAccess {
     loaded_accs: RwLock<HashMap<(String, String), (u64, u64)>>,
     /// 台账增量游标（每小时 ledger/report tick 消费）。
     last_ledger: Mutex<HashMap<(String, String), RouterCounters>>,
+    /// §8.3 近 24h 窗口：每小时 ledger tick 对每条目采样**累计快照**成环
+    /// （容量=26=24h+2 冗余）；`/fee/verify` = 当前累计 − 环内不晚于
+    /// `now−24h` 的最老基线。基线缺失（进程运行不足一个采样周期）⇒
+    /// 基线=零、`window_start_ms`=进程启动时刻（时效如实可判）。
+    win_ring: Mutex<HashMap<(String, String), WindowSamples>>,
+    started_ms: i64,
     last_active_evt_ms: AtomicI64,
     /// `/fee/verify` 命中计数（不进审计——Logging_CS:188）。
     verify_hits: AtomicU64,
     /// §8.3 `/fee/verify` 独立限流桶。
     pub verify_gate: Arc<dyn RateGate>,
+    /// 注 5 误归属可观测性（安全审查 F5）：窗口内「高于 d_miner 的被吞
+    /// set_difficulty 候选」= 矿工份额可能被批量拒的启发式误判面，计数+
+    /// 审计可见（不改归属规则本身——红线⑤/T16 时序钉）。
+    diff_swallow_suspects: AtomicU64,
+    /// §4.7 注册制 report_token（`[fee] report_token`；有值⇒上报头携带）。
+    report_token: Option<String>,
     client_cfg: Option<Arc<ClientConfig>>,
     http: Option<Arc<FeeHttpClient>>,
     poll_interval_ms: u64,
@@ -154,8 +176,15 @@ impl FeeAccess {
             instance_hint,
             loaded_accs: RwLock::new(HashMap::new()),
             last_ledger: Mutex::new(HashMap::new()),
+            win_ring: Mutex::new(HashMap::new()),
+            started_ms: clock.now_ms(),
             last_active_evt_ms: AtomicI64::new(0),
             verify_hits: AtomicU64::new(0),
+            diff_swallow_suspects: AtomicU64::new(0),
+            report_token: runtime
+                .report_token
+                .clone()
+                .filter(|t| !t.trim().is_empty()),
             verify_gate: Arc::new(ManualRateGate::new(
                 VERIFY_PER_MINUTE,
                 VERIFY_PER_MINUTE,
@@ -380,8 +409,9 @@ impl FeeAccess {
     }
 
     /// 会话通道暂停态转移审计（注 5：`fee_channel_diff_mismatch` high，
-    /// 进入/退出各一条；面板黄条+披露区块少收额数据源）。
-    pub fn note_channel_pause(
+    /// 进入/退出各一条；面板黄条+披露区块少收数据源）。F7：emit=async
+    /// （bounded 通道满时对 high 反压）。
+    pub async fn note_channel_pause(
         &self,
         server_id: &str,
         fee_username: &str,
@@ -406,7 +436,7 @@ impl FeeAccess {
             "paused": entered, "user_bps": user_bps, "dev_bps": dev_bps, "reason": reason,
         })));
         e.severity = Severity::High;
-        self.audit.emit(e);
+        self.audit.emit(e).await;
     }
 
     /// `/fee/verify` 命中计数（Logging_CS:188：矿工查询**不进审计**，只进计数，
@@ -419,40 +449,51 @@ impl FeeAccess {
     }
 
     /// fee-config 变化后的热更扇出（INV-3 运行期钳制 + `fee_rate_clamped` 审计）。
-    pub fn fanout_coin(self: &Arc<Self>, coin: &str) {
+    pub async fn fanout_coin(self: &Arc<Self>, coin: &str) {
         let dev = if self.manual_pause.paused() {
             0
         } else {
             self.states.get(coin).effective_dev_bps()
         };
-        for (_k, e) in self.store.snapshot() {
-            let mut r = e.lock().unwrap();
-            let (ec, _) = r.identity();
-            if &*ec != coin {
-                continue;
-            }
-            let user = r.rates().0;
-            let upd = r.set_rates(user, dev);
-            if upd.clamped {
-                drop(r);
-                let mut ev = AuditEvent::new(
-                    self.now_ms(),
-                    uuid::Uuid::now_v7().to_string(),
-                    EventType::FeeRateClamped,
-                    ResultKind::Success,
-                );
-                ev.target_type = Some("server".into());
-                ev.target_id = Some(_k.0.clone());
-                ev.diff_after = Some(crate::audit::diff::redacted_json(&serde_json::json!({
-                    "worker_key": _k.1, "coin": coin,
-                    "requested_dev_bps": upd.requested_dev_bps,
-                    "effective_dev_bps": upd.dev_bps, "user_bps": upd.user_bps,
-                    "reason": "INV-3 (user+dev)<=2000",
-                })));
-                ev.severity = Severity::High;
-                self.audit.emit(ev);
-                continue;
-            }
+        // F7：emit 改 async ⇒ 先在纯同步段内收齐钳制事件（std MutexGuard
+        // 不得跨 await 持有），再逐条投递审计。
+        let clamped: Vec<(String, serde_json::Value)> = self
+            .store
+            .snapshot()
+            .into_iter()
+            .filter_map(|(k, e)| {
+                let mut r = e.lock().unwrap();
+                let (ec, _) = r.identity();
+                if &*ec != coin {
+                    return None;
+                }
+                let user = r.rates().0;
+                let upd = r.set_rates(user, dev);
+                upd.clamped.then(|| {
+                    (
+                        k.0.clone(),
+                        serde_json::json!({
+                            "worker_key": k.1, "coin": coin,
+                            "requested_dev_bps": upd.requested_dev_bps,
+                            "effective_dev_bps": upd.dev_bps, "user_bps": upd.user_bps,
+                            "reason": "INV-3 (user+dev)<=2000",
+                        }),
+                    )
+                })
+            })
+            .collect();
+        for (sid, diff) in clamped {
+            let mut ev = AuditEvent::new(
+                self.now_ms(),
+                uuid::Uuid::now_v7().to_string(),
+                EventType::FeeRateClamped,
+                ResultKind::Success,
+            );
+            ev.target_type = Some("server".into());
+            ev.target_id = Some(sid);
+            ev.diff_after = Some(crate::audit::diff::redacted_json(&diff));
+            ev.severity = Severity::High;
+            self.audit.emit(ev).await;
         }
     }
 
@@ -472,7 +513,7 @@ impl FeeAccess {
             .await
             .unwrap_or_default();
         for c in coins {
-            self.fanout_coin(&c);
+            self.fanout_coin(&c).await;
         }
         let mut e = AuditEvent::new(
             self.now_ms(),
@@ -489,7 +530,7 @@ impl FeeAccess {
         } else {
             "manual dev-fee resumed".into()
         });
-        self.audit.emit(e);
+        self.audit.emit(e).await;
     }
 
     // —————————————————— ticks（scheduler 30s + 1h） ——————————————————
@@ -521,7 +562,7 @@ impl FeeAccess {
     pub async fn repay_and_grace_tick(self: &Arc<Self>) {
         let now = self.now_ms();
         for coin in client::recheck_grace(&self.states, now) {
-            self.fanout_coin(&coin);
+            self.fanout_coin(&coin).await;
             let mut e = AuditEvent::new(
                 now,
                 uuid::Uuid::now_v7().to_string(),
@@ -532,7 +573,7 @@ impl FeeAccess {
             e.target_id = Some(coin.clone());
             e.reason =
                 Some("grace expired -> suspended (dev fee paused, accrual to repay queue)".into());
-            self.audit.emit(e);
+            self.audit.emit(e).await;
         }
         // repay_allowed=false 的币：欠账直接作废并记录（§3.5）
         for st in self.states.snapshot() {
@@ -587,14 +628,14 @@ impl FeeAccess {
                         );
                         e.target_type = Some("coin".into());
                         e.target_id = Some(coin2);
-                        audit.emit(e);
+                        audit.emit(e).await;
                     }
                     Err(err) => tracing::debug!("pending-coin 上报失败（不影响转发面）: {err}"),
                 }
             });
         }
         if summary.changed {
-            self.fanout_coin(coin);
+            self.fanout_coin(coin).await;
         }
         summary.changed
     }
@@ -644,7 +685,7 @@ impl FeeAccess {
         e.diff_after = Some(crate::audit::diff::redacted_json(&serde_json::json!({
             "snapshot": snap, "manual_pause": self.manual_pause.paused(),
         })));
-        self.audit.emit(e);
+        self.audit.emit(e).await;
     }
 
     /// 每小时：本地台账落库（V14，持久对账 §6.3）+ fee-report 批量上报（§4.7）。
@@ -687,6 +728,15 @@ impl FeeAccess {
                     .copied()
                     .unwrap_or_default();
                 last.insert((sid.clone(), wk.clone()), c);
+                // §8.3 近 24h 窗口采样（与台账 tick 同节奏=每小时；环=26 基线）
+                {
+                    let mut ring = self.win_ring.lock().unwrap();
+                    let dq = ring.entry((sid.clone(), wk.clone())).or_default();
+                    dq.push_back((now, c));
+                    while dq.len() > 26 {
+                        dq.pop_front();
+                    }
+                }
                 let st = self.states.get(&coin);
                 let pool = pools.get(&sid).cloned().unwrap_or_default();
                 let du = c.routed_user.saturating_sub(prev.routed_user) as i64;
@@ -802,7 +852,17 @@ impl FeeAccess {
                 "batch_id": uuid::Uuid::now_v7().to_string(),
                 "rows": json_rows,
             });
-            if let Err(e) = http.post_json(&url, body.to_string().as_bytes()).await {
+            // §4.7 注册制准入（F6）：配置了 report_token ⇒ 随头上报
+            // `X-Report-Token`；平台侧注册表非空时未带/错 token=401 拒收。
+            let tok_hdr = self
+                .report_token
+                .as_ref()
+                .map(|t| vec![("x-report-token", t.clone())])
+                .unwrap_or_default();
+            if let Err(e) = http
+                .post_json_h(&url, body.to_string().as_bytes(), &tok_hdr)
+                .await
+            {
                 tracing::debug!("fee-report 上报失败（台账已本地落库）: {e}");
             }
         }
@@ -858,6 +918,54 @@ impl FeeAccess {
 
     // —————————————————— /fee/verify 数据面（§8.3） ——————————————————
 
+    /// §8.3「近 24h」：当前累计 − 采样环基线。基线=环内**最晚一条**
+    /// `ts ≤ now−24h` 的快照（窗口尽量贴齐 24h）；无该点 ⇒ 环内最老快照
+    /// （覆盖=进程存活期，重启清零与 §3.3 注 6 计数器的进程语义一致）；
+    /// 环为空（尚未跑过一个 hourly tick）⇒ 基线=零、起点=进程启动。
+    /// 返回 `(窗口计数, 窗口起点 ms)`。
+    pub fn window_24h_for(
+        &self,
+        sid: &str,
+        wk: &str,
+        current: RouterCounters,
+        now: i64,
+    ) -> (RouterCounters, i64) {
+        let ring = self.win_ring.lock().unwrap();
+        let empty = WindowSamples::default();
+        let dq = ring
+            .get(&(sid.to_string(), wk.to_string()))
+            .unwrap_or(&empty);
+        let (base, start) = pick_window_baseline(dq, now, self.started_ms);
+        (current.saturating_sub(&base), start)
+    }
+
+    /// 注 5 误归属观测（F5）：窗口内吞下「d > d_miner 的 raise 候选」时调用
+    /// ——计数 + 每会话一条 high 审计（不改归属/转发规则本身）。
+    pub fn note_diff_swallow_suspect(&self, server_id: &str, fee_username: &str, d: f64) {
+        let n = self.diff_swallow_suspects.fetch_add(1, Ordering::Relaxed);
+        if n % 100 != 0 {
+            return; // 首条+每 100 条聚合（防审计风暴）
+        }
+        let mut e = AuditEvent::new(
+            self.now_ms(),
+            uuid::Uuid::now_v7().to_string(),
+            EventType::FeeDiffSwallowSuspect,
+            ResultKind::Fail,
+        );
+        e.target_type = Some("server".into());
+        e.target_id = Some(server_id.to_string());
+        e.reason = Some(format!(
+            "window swallowed set_difficulty {d} > d_miner (fee acct {fee_username}; suspected miner-domain retarget swallowed; shares may be pool-rejected until next retarget/notify) total={}",
+            n + 1
+        ));
+        e.severity = Severity::High;
+        let audit = self.audit.clone();
+        tokio::spawn(async move { audit.emit(e).await });
+    }
+    pub fn diff_swallow_suspects(&self) -> u64 {
+        self.diff_swallow_suspects.load(Ordering::Relaxed)
+    }
+
     /// 精确整串匹配命中（无列表/无模糊/无枚举面；T19-②③ 同构 404 由调用方保证）。
     pub async fn verify_hit(&self, port: i64, wallet: &str, worker: &str) -> Option<VerifyHit> {
         let sid = self
@@ -894,6 +1002,7 @@ impl FeeAccess {
             .flatten()
             .unwrap_or_default();
         let st = self.states.get(&coin);
+        let now = self.now_ms();
         let mut hit: Option<VerifyHit> = None;
         for ((s, wk), e) in self.store.snapshot() {
             if s != sid {
@@ -902,8 +1011,12 @@ impl FeeAccess {
             let (obs_wallet, obs_worker) = crate::proxy::util::split_username(&wk);
             if obs_wallet == wallet && obs_worker == worker {
                 let counters = e.lock().unwrap().counters();
+                // §8.3 近 24h 窗口（安全审查 F3：此前直出全生命周期累计却
+                // 标注 window_hours=24，第三方对账双向失真）
+                let (counters, window_start_ms) = self.window_24h_for(&s, &wk, counters, now);
                 hit = Some(VerifyHit {
                     counters,
+                    window_start_ms,
                     user_fee_bps_active: row.as_ref().map(|r| r.fee_bps as i64).unwrap_or(0),
                     dev_state: st.state.as_str(),
                     dev_effective_bps: if self.manual_pause.paused() {
@@ -961,5 +1074,73 @@ impl FeeAccess {
     /// 当前 coin 状态（端点/披露共用读面）。
     pub fn coin_state(&self, coin: &str) -> CoinFeeState {
         self.states.get(coin)
+    }
+}
+
+/// §8.3 基线选取（纯函数，可测）：采样环升序。
+/// - 存在 `ts ≤ now−24h` 的点 ⇒ **最晚**一条（窗口尽量贴齐 24h）；
+/// - 否则环非空 ⇒ 最老快照（覆盖=进程存活期）；
+/// - 环空 ⇒ 零基线 + 进程启动时刻（=全生命周期，如实标注起点）。
+fn pick_window_baseline(dq: &WindowSamples, now: i64, started_ms: i64) -> (RouterCounters, i64) {
+    let mut pick: Option<&(i64, RouterCounters)> = None;
+    for s in dq.iter() {
+        if s.0 <= now - 24 * 3_600_000 {
+            pick = Some(s);
+        }
+    }
+    match pick {
+        Some((ts, c)) => (*c, *ts),
+        None => match dq.front() {
+            Some((ts, c)) => (*c, *ts),
+            None => (RouterCounters::default(), started_ms),
+        },
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn c(routed: u64, accepted: u64) -> RouterCounters {
+        RouterCounters {
+            routed_user: routed,
+            accepted_user: accepted,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn empty_ring_means_lifetime_with_start_marker() {
+        let (base, start) = pick_window_baseline(&WindowSamples::default(), 1_000_000, 7);
+        assert_eq!(base, RouterCounters::default());
+        assert_eq!(start, 7, "零基线时如实回指进程启动=时效可判");
+    }
+
+    #[test]
+    fn short_uptime_uses_oldest_sample() {
+        let mut dq = WindowSamples::default();
+        dq.push_back((100, c(10, 9)));
+        dq.push_back((200, c(25, 20)));
+        // now=300（不足 24h）⇒ 基线=最老采样
+        let (base, start) = pick_window_baseline(&dq, 300, 0);
+        assert_eq!(base, c(10, 9));
+        assert_eq!(start, 100);
+    }
+
+    #[test]
+    fn long_uptime_picks_latest_sample_at_or_before_24h() {
+        const H: i64 = 3_600_000;
+        let now = 100 * H;
+        let mut dq = WindowSamples::default();
+        for i in 0..26i64 {
+            dq.push_back(((now - (25 - i) * H), c(100 + i as u64 * 7, i as u64)));
+        }
+        let (base, start) = pick_window_baseline(&dq, now, 0);
+        assert_eq!(start, now - 24 * H, "最晚的 ≤now-24h 采样点");
+        assert_eq!(base.routed_user, 100 + 7, "=25h 前的累计值");
+        // 窗口=当前−基线（24h 内增量；此前直出全生命周期=审查 F3 缺陷面）
+        let cur = c(100 + 25 * 7, 25);
+        let win = cur.saturating_sub(&base);
+        assert_eq!(win.routed_user, cur.routed_user - base.routed_user);
     }
 }

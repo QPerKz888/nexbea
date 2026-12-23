@@ -18,7 +18,7 @@ const probe = ref<string | null>(null)
 onMounted(async () => {
   if (!meta.platformVisible) return
   try {
-    await http.get(API.platformFeeConfig, { skipAuthRedirect: true })
+    await http.get(API.platformFeeConfig!, { skipAuthRedirect: true })
     probe.value = null
   } catch (e) {
     probe.value = errText(e)
