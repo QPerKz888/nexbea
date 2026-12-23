@@ -54,3 +54,35 @@
 - 面板 TLS 写路径（M4.8）、平台 Tab 真实接线（M4）、auto 路由表数据（M4.4）：UI 已就位、按后端旗标/404 如实显示空态与注记。
 - M3.5 原文「v1 构建产物 grep 无 platform 路径」与「按 /api/nexbea/info 旗标显示」（本轮任务指令）冲突：按任务指令实现为**动态门控**（守卫 redirect + 菜单隐藏，实测通过），静态路由表保留 path 字符串；裁决理由记录于 router/index.ts:96-98 注释。
 - EN 语言逐屏截图未拍（zh 全量+代码级双字典）；423 锁定倒计时 UI 为源码级核对（LoginView.vue:113-168），未在浏览器制造真实 5 连败锁定（会锁死 smoke 账号 15 分钟，锁状态机本身由 T8 覆盖）。
+
+---
+
+## 阶段 17 补记（2026-12-24，M3 复查第二轮 · 收口阶段 15 遗留）
+
+- **收口：DisclosurePanel 浏览器级渲染核验**（阶段 15「未收口缺口 1」）。v2 release 临时实例
+  127.0.0.1:45318（fixture 三件 + 手打确认句建 1500bps 费钱包），ZCode 内置浏览器实测：
+  - `10-overview-disclosure-v2.png`：总览顶部披露横幅六要素全渲染——开发费口径句
+    （「被接受有效份额×千分之一」）/ 端口 :1111 「用户抽水 1500 bps (15.00%)」/「抽水去向
+    0x63d8…01FE」（打码+title 全量）/「开发费 0 bps (0.00%) · inactive · none · v0 · 宽限 —」/
+    「对账两列 routed 0/0 · accepted 0」/ `/fee/verify?wallet=…&port=1111` 自证 URL+复制按钮 +
+    补缴队列行；F2 修复（types.ts 对齐后端嵌套契约）经浏览器证实生效——**费端口非零态、
+    未误入零态横幅**。
+  - `11-port-edit-modal-v2.png`：编辑弹窗字段=监听端口/显示名/币种/接入协议(TCP/SSL)/连接上限/
+    连接模式/主备矿池(tcp/ssl)，**零钱包字段**，底部红线声明「不提供钱包替换/统一钱包/远程
+    下发等任何改派入口」在位。
+  - v2 构建深链 `#/system/platform`、`#/system/auto` 均被守卫重定向 `#/system/index/chartcard`
+    （浏览器实测 URL 断言）；侧导航仅 总览/审计日志/安全/设置。
+  - platform 实例 45319（mode=platform）：菜单出现 自动通道/平台运营——`12-platform-tab.png`
+    （§4.8 五区块骨架+手打确认句注记）、`13-auto-channels.png`（通道状态=auto/status 实时
+    JSON 直读、调度表/auto/routes 真实空态、币种推断记录=审计流过滤）。
+- **423 锁定倒计时由「源码级核对」升级为「HTTP 实测」**：锁定态数据面直写 `nexbea_users.
+  locked_until_ms` 后登录 ⇒ `423 + Retry-After: 892 + {"message":"account locked"}`——正是
+  LoginView.vue:114-119 倒计时消费的形状。完整 5 败→423 状态机由 `brute_lockout` 本轮复跑
+  11/11 覆盖（33.25s）。
+- **文案时效修正（3 条 zh/en 各一）**：`settings.tlsNote`（POST /api/web/tls/1|0 已实装+重启
+  生效语义）、`auto.routesNote`（auto/status+routes 已实装，页面显示的是实时数据而非「待
+  实装」）、`platform.shell`（§4.5 管理接口已实装，Tab 的 CRUD/发布/台账接线在 M4 收尾队列
+  ——阶段 14 未尽②）。
+- 浏览器通道注记（非面板缺陷，如实记录）：IAB 宿主对登录按钮的 Playwright actionability 等待
+  超时（页面对象存在、`elementFromPoint` 命中按钮内 span），改用页面原生 click 提交成功、
+  渲染与跳转全正常；阶段 11 已证真实交互（Enter/点击）无碍。
