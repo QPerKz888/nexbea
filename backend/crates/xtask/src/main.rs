@@ -2,6 +2,7 @@
 //! - `cargo xtask check`     ：fmt + clippy -D warnings × 3 feature + test × 3 feature + xtask 自测
 //! - `cargo xtask audit-v1`  ：V1 纯度审计（M1 落地字节门 + 符号可得性门；pdb 符号扫描全量在 M4.6）
 //! - `cargo xtask repro`     ：SOURCE_DATE_EPOCH 双构建 sha256 对比（M4.6 完整化）
+//! - `cargo xtask package-portable`：装配免部署包 `nexbea-portable/`（§5.6；发布工程化）
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,10 @@ fn main() -> Result<()> {
         "audit-v1" => audit_v1::run(),
         "audit-purge" => audit_purge(&args[1..]),
         "repro" => repro(),
-        other => bail!("未知任务: {other}（可用: check | audit-v1 | audit-purge | repro）"),
+        "package-portable" => package_portable(),
+        other => bail!(
+            "未知任务: {other}（可用: check | audit-v1 | audit-purge | repro | package-portable）"
+        ),
     }
 }
 
@@ -232,6 +236,76 @@ fn repro() -> Result<()> {
         bail!("repro 失败: 两次构建哈希不一致 {h1} != {h2}");
     }
     println!("repro ok: sha256={h1}");
+    Ok(())
+}
+
+/// `cargo xtask package-portable`（§5.6 免部署 EXE 桥；任务「免部署版打包」）：
+/// v2 轨道 release 构建 → 装配 `nexbea-portable/`（exe + 预置 proxy.toml +
+/// 启动说明 + VERSION + SHA256SUMS）。前置：`npm run build:v2` 已产出
+/// frontend/dist-v2（rust-embed 编译期输入，本任务不代理跑 npm）。
+/// 模板单一真相源 = `release/portable/`（随仓库审计），产物目录不入库。
+fn package_portable() -> Result<()> {
+    let dir = backend_dir();
+    let repo = dir
+        .parent()
+        .context("backend/ 必须位于仓库根内（package-portable 以仓库根定位模板与产物目录）")?
+        .to_path_buf();
+    let spa = repo.join("frontend").join("dist-v2").join("index.html");
+    if !spa.is_file() {
+        bail!(
+            "缺前端产物 {}——先在 nexbea/frontend 执行 npm run build:v2（v2 exe 内嵌输入）",
+            spa.display()
+        );
+    }
+    cargo(
+        &dir,
+        &[
+            "build",
+            "--release",
+            "--no-default-features",
+            "--features",
+            "v2",
+        ],
+    )?;
+    let exe_name = if cfg!(windows) {
+        "nexbea.exe"
+    } else {
+        "nexbea"
+    };
+    let exe = dir.join("target").join("release").join(exe_name);
+    if !exe.is_file() {
+        bail!("未找到发行产物 {exe:?}");
+    }
+    let out = repo.join("nexbea-portable");
+    std::fs::create_dir_all(&out)?;
+    let templates = repo.join("release").join("portable");
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    std::fs::copy(&exe, out.join(exe_name))?;
+    files.push((exe_name.into(), out.join(exe_name)));
+    for name in ["proxy.toml", "启动说明.md"] {
+        let src = templates.join(name);
+        if !src.is_file() {
+            bail!("打包模板缺失: {}", src.display());
+        }
+        std::fs::copy(&src, out.join(name))?;
+        files.push((name.into(), out.join(name)));
+    }
+    std::fs::write(
+        out.join("VERSION"),
+        format!("{}\n", env!("CARGO_PKG_VERSION")),
+    )?;
+    files.push(("VERSION".into(), out.join("VERSION")));
+    let mut sums = String::new();
+    for (name, path) in &files {
+        sums.push_str(&format!("{}  {}\n", sha256_file(path)?, name));
+    }
+    std::fs::write(out.join("SHA256SUMS.txt"), sums)?;
+    println!(
+        "package-portable ok: {}（exe {} 字节，sha256={}）",
+        out.display(),
+        exe.metadata()?.len(),
+        sha256_file(&exe)?
+    );
     Ok(())
 }
 

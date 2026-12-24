@@ -13,3 +13,9 @@ frontend/dist/*
 !frontend/dist/index.html
 frontend/dist-v1/*
 frontend/dist-v2/*
+# 环境变量/密钥文件永不入库
+.env
+.env.*
+# 免部署包装配产物（cargo xtask package-portable 生成；模板真相源=release/portable/）
+nexbea-portable/
+!release/portable/proxy.toml

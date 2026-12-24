@@ -119,15 +119,21 @@ async fn t3_matrix_v1_seven_ports_conservation() {
     // 每端口 200 矿机并发（各自 127.x 源 IP）× 50 shares。
     let mut join = tokio::task::JoinSet::new();
     for (pi, (sid, addr, _pool)) in handles.iter().enumerate() {
+        // 全网格门：本端口 200 条上游连接在池侧全部 authorize 后才放行出账
+        // ——peak_conns==200 从此是确定性事实（release 调度不再制造假阳性）。
+        let mesh_stats = _pool.stats.clone();
         for mi in 0..MINERS_PER_PORT {
             let addr_s = addr.to_string();
             let wallet = format!("0xPX{pi:02}M{mi:03}");
             let device = format!("rig{mi}");
             let sid = sid.clone();
+            let mesh_stats = mesh_stats.clone();
             join.spawn(async move {
                 let mut miner = MockMiner::new(addr_s, wallet.clone(), device);
                 miner.bind_ip = Some(loopback_ip(pi * MINERS_PER_PORT + mi));
                 miner.ack_timeout = std::time::Duration::from_secs(30);
+                miner.mesh_target = MINERS_PER_PORT;
+                miner.mesh_pool = Some(mesh_stats);
                 miner.shares = (0..SHARES_PER_MINER)
                     .map(|i| {
                         if i % INVALID_EVERY == 0 {

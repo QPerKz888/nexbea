@@ -103,6 +103,14 @@ pub struct MockMiner {
     pub share_gap: Duration,
     /// 等待每条 submit 回执的超时（T15：每条必在限时内回执）。
     pub ack_timeout: Duration,
+    /// 全网格门（T3 峰值断言用）：>0 时，authorize 发出后、首条 submit 前
+    /// 轮询等待 `mesh_pool.authorizes ≥ mesh_target`（上限 30s，超时如实放行
+    /// 让守恒断言自己揭穿异常）。= 把「全部上游连接同时在场」做成**确定性
+    /// 状态**而非调度运气——release 下首发矿机会在尾批会话建连前完成整场
+    /// （2026-12-24 实测 peak=194/200 假阳性），debug 侥幸掩盖。0=关闭，
+    /// 其余测试行为零变化。
+    pub mesh_target: usize,
+    pub mesh_pool: Option<std::sync::Arc<super::mock_pool::PoolStats>>,
 }
 
 /// 会话结果（守恒断言输入）。
@@ -151,6 +159,8 @@ impl MockMiner {
             shares: Vec::new(),
             share_gap: Duration::ZERO,
             ack_timeout: Duration::from_secs(5),
+            mesh_target: 0,
+            mesh_pool: None,
         }
     }
 
@@ -224,6 +234,20 @@ impl MockMiner {
         let auth = serde_json::json!({"id":auth_id,"method":"mining.authorize","params":[self.username(), "x"]});
         if self.send(&mut conn, &auth).await.is_err() {
             return out;
+        }
+
+        // 全网格门（见 mesh_target 字段注释）：等池侧 authorizes 达标再出账。
+        // authorize→ack 的转发链在门等待期间照常进行（读任务独立轮询）。
+        if self.mesh_target > 0 {
+            if let Some(st) = &self.mesh_pool {
+                use std::sync::atomic::Ordering as O;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                while (st.authorizes.load(O::Relaxed) as usize) < self.mesh_target
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
         }
 
         // 提交所有份额（逐条，记录 id→是否已回执）

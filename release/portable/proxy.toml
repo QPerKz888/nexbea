@@ -1,0 +1,37 @@
+# Nexbea 免部署包配置（v2 轨道：EXE 桥 / bridge）
+# ─────────────────────────────────────────────────────────────────────
+# 首次使用：双击 nexbea.exe，或命令行执行
+#     nexbea.exe bridge --wizard
+# 向导会带你完成：选监听端口 → 防火墙一键放行 → 给矿机贴局域网地址。
+# 向导结果写入本目录 bridge.toml（本文件只放「发行预置」，一般无需手改）。
+
+[bridge]
+# 官方托管通道（stratum-over-wss）接入点。
+# ⚠ 占位域名：正式发行时由发布脚本替换为真实域名（前置 Cloudflare，
+#   绝不写裸 IP、不暴露源站）。域名未就绪前桥会在面板状态区如实显示
+#   「connecting / backoff」重连退避，不影响本地监听。
+upstream_wss = "auto.nexbea.example:443"
+max_miners = 5000          # 并发矿机连接上限（内存预算 §5.6：5000 会话 <300MB）
+enable_beacon = false      # true=向局域网 UDP 广播自身存在（可选发现协议）
+
+# 矿机端口 → 币种映射（coin 留空 = 依赖矿机 authorize 用户名的 .COIN 后缀推断）。
+# 桥对矿机字节 1:1 直通，绝不改写；映射只用于展示与出站握手提示。
+[[bridge.map]]
+listen = "0.0.0.0:8008"
+coin = "ETH"
+
+[[bridge.map]]
+listen = "0.0.0.0:14444"
+coin = "KAS"
+
+# ─────────────────────────────────────────────────────────────────────
+# 以下段落仅当你用同一 exe 跑完整 v2 面板（nexbea.exe run）时生效；
+# 桥模式（bridge）不读取、不发起任何 fee 拉取。
+# [fee]
+# # 平台费率配置下发源（占位域名，同上）。
+# platform_base_url = "https://fee.nexbea.example"
+# # 平台 Ed25519 公钥 pin（base64）。pin 值以平台运营方公示 / 其面板
+# # GET /api/nexbea/platform/status 的 pubkey_b64 为准。
+# # 未 pin = 验签必失败 = 开发费自动停用（GraceCached→Suspended，
+# # 零误收，方向安全；见 docs/RUNBOOK-平台运营.md 的密钥章节）。
+# pinned_pubkeys = []
