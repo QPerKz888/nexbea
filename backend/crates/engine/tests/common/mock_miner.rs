@@ -111,6 +111,13 @@ pub struct MockMiner {
     /// 其余测试行为零变化。
     pub mesh_target: usize,
     pub mesh_pool: Option<std::sync::Arc<super::mock_pool::PoolStats>>,
+    /// 首条 submit 前的布尔探针门（与 mesh 门同族，用途=挂载态确定性）：
+    /// Some(f) ⇒ 出账前轮询等待 `f()==true`（上限 30s，超时如实放行让后续
+    /// 断言自证）。T19 披露测试用它等「fee 通道已挂载」（池侧 authorize ack→
+    /// fee_attach 完成后路由才会发生）——否则 release 高速连发下 120 条
+    /// submit 可在挂载前全部出账 ⇒ `routed_user=0` 假阳性（2026-12-24
+    /// chain2 实测；产品侧该行为恰为「未挂载零改派」的 fail-safe，非缺陷）。
+    pub pre_submit_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// 会话结果（守恒断言输入）。
@@ -161,6 +168,7 @@ impl MockMiner {
             ack_timeout: Duration::from_secs(5),
             mesh_target: 0,
             mesh_pool: None,
+            pre_submit_probe: None,
         }
     }
 
@@ -247,6 +255,14 @@ impl MockMiner {
                 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+            }
+        }
+
+        // 探针门（见 pre_submit_probe 字段注释）：等待「挂载态」条件成立再出账。
+        if let Some(probe) = &self.pre_submit_probe {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while !probe() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
         }
 

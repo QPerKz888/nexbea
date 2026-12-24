@@ -59,11 +59,20 @@ async fn session_setup(sid: &str) -> (ProxyTestApp, Arc<nexbea::fee::FeeAccess>,
     let (_id, addr) = app
         .start_port(server_row(sid, pool.addr_str(), None, 0, 0, 0))
         .await;
-    let out = MockMiner::new(addr.to_string(), "0xMinerG", "rig1")
+    // 出账前等 fee 通道挂载完成（池 ack→fee_attach 是异步链路；release 高速
+    // 连发下全部 submit 可能先于挂载出账 ⇒ routed_* 恒 0 的测试假阳性。产品侧
+    // 「未挂载零改派」是 fail-safe，非缺陷。2026-12-24 chain2 实测驱动）。
+    let mut miner = MockMiner::new(addr.to_string(), "0xMinerG", "rig1")
         .with_shares(shares(120))
-        .with_gap(Duration::from_millis(1))
-        .run()
-        .await;
+        .with_gap(Duration::from_millis(1));
+    {
+        let acc = access.clone();
+        let sid_s = sid.to_string();
+        miner.pre_submit_probe = Some(std::sync::Arc::new(move || {
+            !acc.store.entries_of_server(&sid_s).is_empty()
+        }));
+    }
+    let out = miner.run().await;
     assert_eq!(out.acked + out.rejected, 120, "会话健康: {out:?}");
     let port = addr.port() as i64;
     let sid2 = sid.to_string();
