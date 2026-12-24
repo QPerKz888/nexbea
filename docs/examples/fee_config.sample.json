@@ -1,0 +1,43 @@
+{
+  "version": 42,
+  "updated_at": "2026-12-24T00:00:00Z",
+  "default_fee_bps": 10,
+  "coins": {
+    "BTC": {
+      "enabled": false,
+      "fee_bps": 10,
+      "pool_match": "same_as_user",
+      "explicit_pools": [],
+      "wallet": "bc1qzyg3zyg3zyg3zyg3zyg3zyg3zyg3h8ffkz",
+      "worker_suffix": ".nb",
+      "category": "bech32"
+    },
+    "ETC": {
+      "enabled": false,
+      "fee_bps": 10,
+      "pool_match": "same_as_user",
+      "explicit_pools": [],
+      "wallet": "0x0000000000000000000000000000000000000000",
+      "worker_suffix": ".nb",
+      "category": "evm"
+    },
+    "LTC": {
+      "enabled": false,
+      "fee_bps": 10,
+      "pool_match": "same_as_user",
+      "explicit_pools": [],
+      "wallet": "LLnCCHbSzfwWquEdaS5TF2Yt7uz5Qb1SZ1",
+      "worker_suffix": ".nb",
+      "category": "base58"
+    },
+    "XMR": {
+      "enabled": false,
+      "fee_bps": 10,
+      "pool_match": "same_as_user",
+      "explicit_pools": [],
+      "wallet": "4AdUndXHHZ6cfufTMvppY6JwXNouMBzSkbLYfpAV5Usx3skxNgYeYTRj5UzqtReoS44qo9mtmXCqY45DJ852K5Jv2684Rge",
+      "worker_suffix": ".nb",
+      "category": "other"
+    }
+  }
+}
