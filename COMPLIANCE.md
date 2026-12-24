@@ -2,7 +2,7 @@
 
 本文件是 Nexbea 的**收费与用途承诺**，面向三类读者：操作者（跑软件的人）、
 矿工（份额经过代理的人）、审计者（对账的人）。与 README/SECURITY 冲突时，
-以本文件的收益口径为准；实现事实以 `docs/Nexbea架构规格.md` §3/§4 为准。
+以本文件的收益口径为准；实现事实以架构规格（工作区 `docs/Nexbea架构规格.md`）§3/§4 为准。
 
 ## 1. 一句话版本
 
@@ -12,7 +12,8 @@
 
 ## 2. V1 自用版：零抽水声明
 
-- V1 = 默认审计轨道（`--no-default-features --features v1`）。`fee/`、`platform/`、
+- V1 = 审计轨道，构建命令显式点名 `--no-default-features --features v1`
+  （cargo `default` 为空，未点名轨道编译即失败——见 README 构建矩阵）。`fee/`、`platform/`、
   `auto/`、`bridge/` 模块被 cargo feature **整体排除出编译单元**：二进制内不存在
   费率累加器、不存在 fee 钱包 authorize、不存在任何份额改派代码路径。
 - 这不是口头承诺，有机械证明链（`cargo xtask audit-v1`，可本地复跑）：
