@@ -50,8 +50,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-      - name: 前端 dist 占位（fmt/clippy 不需要内容，rust-embed 需要目录存在）
-        run: node C:/Program Files/nodejs/node_modules/npm/bin/npm-cli.js ci --prefix frontend
+      - name: rust-embed 目录占位（fmt/clippy 不需要 dist 内容，但需要三个目录存在）
+        run: mkdir -p frontend/dist frontend/dist-v1 frontend/dist-v2
         shell: bash
       - run: cargo fmt --manifest-path backend/Cargo.toml --all --check
       - run: cargo clippy --manifest-path backend/Cargo.toml --no-default-features --features v1 --all-targets -- -D warnings
@@ -106,8 +106,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-      - run: cargo build --release --no-default-features --features v1
-      # 对照轨：audit 的符号主门以 v2 现场命中做阳性对照，须与 v1 同链构建
+      # 与本地实测链 chain3b 同序：v2 release 先场（audit 以 v2 符号做阳性对照，
+      # v1 审计构建由 xtask 自管，避免同 target 目录互相顶换 exe）
       - run: cargo build --release --no-default-features --features v2
       - run: cargo xtask audit-v1
       - uses: actions/upload-artifact@v4
