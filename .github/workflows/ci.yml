@@ -53,7 +53,8 @@ jobs:
       - name: rust-embed 目录占位（fmt/clippy 不需要 dist 内容，但需要三个目录存在）
         run: mkdir -p frontend/dist frontend/dist-v1 frontend/dist-v2
         shell: bash
-      - run: cargo fmt --manifest-path backend/Cargo.toml --all --check
+      - run: cargo fmt --all --check
+        working-directory: backend
       - run: cargo clippy --no-default-features --features v1 --all-targets -- -D warnings
         working-directory: backend
       - run: cargo clippy --no-default-features --features v2 --all-targets -- -D warnings

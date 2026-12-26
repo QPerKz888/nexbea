@@ -1,3 +1,5 @@
+# 全链验证（566 测试、三轨 release、audit-v1、repro sha256）均在 1.100.1 完成；
+# 钉死工具链使 CI/贡献者/xtask repro 与发布构建同编译器——升级=显式改动+重跑全门禁。
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

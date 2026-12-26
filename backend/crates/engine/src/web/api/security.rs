@@ -465,29 +465,6 @@ pub async fn bans_delete(
     Ok(Json(json!({ "message": "ok" })))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 联调实测钉死的回归：`?1`=cursor 硬编码槽 ⇒ `?{}` 编号必须从 2 起
-    /// （否则首个筛选条件覆写 cursor、LIMIT 参数错位 ⇒ 500）。
-    #[test]
-    fn bind_positions_numbering_after_cursor_slot() {
-        let q = AuditQuery {
-            event: Some("login_fail".into()),
-            before: Some(999),
-            ..Default::default()
-        };
-        let (w, vals) = audit_filter(&q, 7);
-        let sql = bind_positions(&format!("{AUDIT_SELECT} {w} ORDER BY id DESC LIMIT ?{{}}"));
-        assert!(sql.contains("id > ?1"), "{sql}");
-        assert!(sql.contains("event_type = ?2"), "{sql}");
-        assert!(sql.contains("id < ?3"), "{sql}");
-        assert!(sql.ends_with("LIMIT ?4"), "{sql}");
-        assert_eq!(vals.len(), 3); // cursor + event + before（limit 由调用方追加）
-    }
-}
-
 // ——————————————————————————————— 锁定态（§8.3 lockout 组；§7.2/D17 双入口）———————————————————————————————
 //
 // §7.2/D17：永久锁/推进锁**只能**由 ① 本机 CLI 或 ② 已认证面板 + 当前口令 触达
@@ -983,4 +960,27 @@ pub async fn totp_recovery(
         "recovery_codes": codes,
         "note": "一次性展示；再次调用将作废旧组",
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 联调实测钉死的回归：`?1`=cursor 硬编码槽 ⇒ `?{}` 编号必须从 2 起
+    /// （否则首个筛选条件覆写 cursor、LIMIT 参数错位 ⇒ 500）。
+    #[test]
+    fn bind_positions_numbering_after_cursor_slot() {
+        let q = AuditQuery {
+            event: Some("login_fail".into()),
+            before: Some(999),
+            ..Default::default()
+        };
+        let (w, vals) = audit_filter(&q, 7);
+        let sql = bind_positions(&format!("{AUDIT_SELECT} {w} ORDER BY id DESC LIMIT ?{{}}"));
+        assert!(sql.contains("id > ?1"), "{sql}");
+        assert!(sql.contains("event_type = ?2"), "{sql}");
+        assert!(sql.contains("id < ?3"), "{sql}");
+        assert!(sql.ends_with("LIMIT ?4"), "{sql}");
+        assert_eq!(vals.len(), 3); // cursor + event + before（limit 由调用方追加）
+    }
 }
