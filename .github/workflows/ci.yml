@@ -54,7 +54,7 @@ jobs:
         run: mkdir -p frontend/dist frontend/dist-v1 frontend/dist-v2
         shell: bash
       - run: cargo fmt --manifest-path backend/Cargo.toml --all --check
-      - run: cargo clippy --manifest-path backend/Cargo.toml --no-default-features --features v1 --all-targets -- -D warnings
+      - run: cargo clippy --no-default-features --features v1 --all-targets -- -D warnings
         working-directory: backend
       - run: cargo clippy --no-default-features --features v2 --all-targets -- -D warnings
         working-directory: backend
