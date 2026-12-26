@@ -61,7 +61,7 @@ jobs:
         working-directory: backend
       - run: cargo clippy --no-default-features --features platform --all-targets -- -D warnings
         working-directory: backend
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p xtask --all-targets -- -D warnings
         working-directory: backend
 
   # 三轨道并行：debug 构建 + 全量测试（串行测试线程：网络 e2e 端口互踩，见仓库纪律）
